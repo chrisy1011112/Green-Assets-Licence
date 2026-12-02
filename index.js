@@ -18,11 +18,16 @@ const {
   DISCORD_CLIENT_ID
 } = process.env;
 
+const DEFAULT_PRODUCT_ID = 'green-assets-licence';
 const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
 
 // --- 1. EXPRESS API FOR ROBLOX ---
 const app = express();
 app.use(express.json());
+
+app.get('/', (_req, res) => {
+  res.status(200).json({ service: 'Green-Assets-Licence', status: 'online' });
+});
 
 app.get('/health', (_req, res) => {
   res.status(200).json({ ok: true });
@@ -35,7 +40,7 @@ app.post('/verify', async (req, res) => {
   }
 
   const robloxUserId = Number(req.body.roblox_user_id);
-  const productId = String(req.body.product_id || 'default');
+  const productId = String(req.body.product_id || DEFAULT_PRODUCT_ID);
   if (!robloxUserId) {
     return res.status(400).json({ valid: false, reason: 'missing_roblox_user_id' });
   }
@@ -57,7 +62,7 @@ app.post('/verify', async (req, res) => {
   return res.status(200).json({ valid, reason: valid ? 'active' : 'not_licensed' });
 });
 
-app.listen(PORT, () => console.log(`HTTP API running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Green-Assets-Licence API running on port ${PORT}`));
 
 // --- 2. DISCORD BOT ---
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
@@ -72,11 +77,11 @@ const commands = [
     .setDescription('Confirm the verification code in your Roblox profile bio'),
   new SlashCommandBuilder()
     .setName('grant')
-    .setDescription('Admin: Grant a license to a user')
+    .setDescription('Admin: Grant a Green-Assets-Licence to a user')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addUserOption(o => o.setName('discord_user').setDescription('Discord user').setRequired(true))
     .addIntegerOption(o => o.setName('roblox_id').setDescription('Roblox numeric UserId').setRequired(true))
-    .addStringOption(o => o.setName('product').setDescription('Product ID (default: default)')),
+    .addStringOption(o => o.setName('product').setDescription(`Product ID (default: ${DEFAULT_PRODUCT_ID})`)),
   new SlashCommandBuilder()
     .setName('revoke')
     .setDescription('Admin: Revoke all active licenses for a Discord user')
@@ -156,7 +161,7 @@ client.on('interactionCreate', async (interaction) => {
     await interaction.deferReply({ ephemeral: true });
     const targetUser = interaction.options.getUser('discord_user', true);
     const robloxId = interaction.options.getInteger('roblox_id', true);
-    const product = interaction.options.getString('product') || 'default';
+    const product = interaction.options.getString('product') || DEFAULT_PRODUCT_ID;
 
     const { error } = await supabase.from('licenses').insert({
       discord_user_id: targetUser.id,
