@@ -106,6 +106,16 @@ function requireAdminPanel(req, res, next) {
   return next();
 }
 
+function isProductAvailable(productInfo) {
+  if (!productInfo || typeof productInfo !== "object") return false;
+  if (productInfo.available === false) return false;
+  const status = String(productInfo.status || "").trim().toLowerCase();
+  if (status === "unavailable" || status === "disabled" || status === "coming_soon") {
+    return false;
+  }
+  return true;
+}
+
 async function fetchCatalogFromGitHub() {
   const res = await fetch(GITHUB_PRODUCTS_URL, { cache: "no-store" });
   if (!res.ok) {
@@ -313,6 +323,22 @@ app.post("/purchase", requireApiSecret, async (req, res) => {
     }
     if (existingReceipt) {
       return res.json({ ok: true, duplicate: true });
+    }
+
+    try {
+      const catalogMap = await fetchCatalogFromGitHub();
+      const prodSpec = Object.prototype.hasOwnProperty.call(catalogMap, String(product_id))
+        ? catalogMap[String(product_id)]
+        : null;
+      if (prodSpec && !isProductAvailable(prodSpec)) {
+        return res.status(403).json({
+          ok: false,
+          reason: "product_unavailable",
+          detail: "This product is currently unavailable to purchase.",
+        });
+      }
+    } catch (catErr) {
+      console.warn("Catalog availability check warning:", catErr.message);
     }
 
     const { data: linkRow, error: linkErr } = await supabase
@@ -791,7 +817,7 @@ app.get("/admin", (_req, res) => {
       if (prodIds.length === 0) {
         const opt = document.createElement("option");
         opt.value = "";
-        opt.textContent = "Enter product_id or load catalog";
+        opt.textContent = "No products loaded";
         sel.appendChild(opt);
       } else {
         for (const pid of prodIds) {
