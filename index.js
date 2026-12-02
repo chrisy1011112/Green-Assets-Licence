@@ -123,7 +123,10 @@ client.on('interactionCreate', async (interaction) => {
       verification_code: code
     });
 
-    if (error) return interaction.editReply('Database error creating link request.');
+    if (error) {
+      console.error('Supabase pending_links upsert error:', error);
+      return interaction.editReply(`Database error creating link request: ${error.message}`);
+    }
 
     return interaction.editReply(
       `Found **${user.name}** (\`${user.id}\`).\n1. Paste \`${code}\` anywhere in your Roblox **About/Bio**.\n2. Run \`/confirm\` here.`
@@ -132,13 +135,16 @@ client.on('interactionCreate', async (interaction) => {
 
   if (interaction.commandName === 'confirm') {
     await interaction.deferReply({ ephemeral: true });
-    const { data: pending } = await supabase
+    const { data: pending, error: selectError } = await supabase
       .from('pending_links')
       .select('*')
       .eq('discord_user_id', interaction.user.id)
       .single();
 
-    if (!pending) {
+    if (selectError || !pending) {
+      if (selectError && selectError.code !== 'PGRST116') {
+        console.error('Supabase pending_links select error:', selectError);
+      }
       return interaction.editReply('No pending link found. Run `/link <username>` first.');
     }
 
@@ -151,7 +157,15 @@ client.on('interactionCreate', async (interaction) => {
       );
     }
 
-    await supabase.from('pending_links').delete().eq('discord_user_id', interaction.user.id);
+    const { error: deleteError } = await supabase
+      .from('pending_links')
+      .delete()
+      .eq('discord_user_id', interaction.user.id);
+
+    if (deleteError) {
+      console.error('Supabase pending_links delete error:', deleteError);
+    }
+
     return interaction.editReply(
       `Verified! Your Discord is linked to **${pending.roblox_username}** (\`${pending.roblox_user_id}\`). You can remove the code from your bio now.`
     );
@@ -170,7 +184,10 @@ client.on('interactionCreate', async (interaction) => {
       status: 'active'
     });
 
-    if (error) return interaction.editReply('Failed to grant license in database.');
+    if (error) {
+      console.error('Supabase licenses insert error:', error);
+      return interaction.editReply(`Failed to grant license in database: ${error.message}`);
+    }
     return interaction.editReply(`Granted **${product}** license to <@${targetUser.id}> (Roblox ID: \`${robloxId}\`).`);
   }
 
@@ -184,7 +201,10 @@ client.on('interactionCreate', async (interaction) => {
       .eq('discord_user_id', targetUser.id)
       .eq('status', 'active');
 
-    if (error) return interaction.editReply('Failed to revoke license.');
+    if (error) {
+      console.error('Supabase licenses revoke error:', error);
+      return interaction.editReply(`Failed to revoke license: ${error.message}`);
+    }
     return interaction.editReply(`Revoked active licenses for <@${targetUser.id}>.`);
   }
 });
