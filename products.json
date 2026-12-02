@@ -6,6 +6,7 @@
       "file_path": "files/green-assets-licence.rbxm",
       "dev_product_id": 0,
       "price_robux": 0,
+      "discount_percent": 0,
       "image_id": ""
     },
     "marshalling-wands": {
@@ -13,8 +14,22 @@
       "description": "Interactive marshalling wands tool for Roblox.",
       "file_path": "files/marshalling-wands.rbxm",
       "dev_product_id": 9876543210,
+      "sale_dev_product_id": 9876543211,
       "price_robux": 250,
+      "discount_percent": 20,
       "image_id": "rbxassetid://1234567890"
+    }
+  },
+  "promo_codes": {
+    "GREEN20": {
+      "discount_percent": 20,
+      "applies_to": "*",
+      "dev_product_id": 9876543211
+    },
+    "VIPFREE": {
+      "discount_percent": 100,
+      "applies_to": "green-assets-licence",
+      "dev_product_id": 0
     }
   }
 }
