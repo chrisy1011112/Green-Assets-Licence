@@ -1,0 +1,187 @@
+const express = require('express');
+const { createClient } = require('@supabase/supabase-js');
+const {
+  Client,
+  GatewayIntentBits,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  PermissionFlagsBits
+} = require('discord.js');
+
+const {
+  PORT = 3000,
+  SUPABASE_URL,
+  SUPABASE_SECRET_KEY,
+  ROBLOX_API_SECRET,
+  DISCORD_TOKEN,
+  DISCORD_CLIENT_ID
+} = process.env;
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
+
+// --- 1. EXPRESS API FOR ROBLOX ---
+const app = express();
+app.use(express.json());
+
+app.get('/health', (_req, res) => {
+  res.status(200).json({ ok: true });
+});
+
+app.post('/verify', async (req, res) => {
+  const auth = req.headers.authorization || '';
+  if (auth !== `Bearer ${ROBLOX_API_SECRET}`) {
+    return res.status(401).json({ valid: false, reason: 'unauthorized' });
+  }
+
+  const robloxUserId = Number(req.body.roblox_user_id);
+  const productId = String(req.body.product_id || 'default');
+  if (!robloxUserId) {
+    return res.status(400).json({ valid: false, reason: 'missing_roblox_user_id' });
+  }
+
+  const { data, error } = await supabase
+    .from('licenses')
+    .select('id')
+    .eq('roblox_user_id', robloxUserId)
+    .eq('product_id', productId)
+    .eq('status', 'active')
+    .limit(1);
+
+  if (error) {
+    console.error('Verify DB error:', error);
+    return res.status(500).json({ valid: false, reason: 'db_error' });
+  }
+
+  const valid = Array.isArray(data) && data.length > 0;
+  return res.status(200).json({ valid, reason: valid ? 'active' : 'not_licensed' });
+});
+
+app.listen(PORT, () => console.log(`HTTP API running on port ${PORT}`));
+
+// --- 2. DISCORD BOT ---
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+
+const commands = [
+  new SlashCommandBuilder()
+    .setName('link')
+    .setDescription('Start linking your Roblox account')
+    .addStringOption(o => o.setName('username').setDescription('Your Roblox username').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('confirm')
+    .setDescription('Confirm the verification code in your Roblox profile bio'),
+  new SlashCommandBuilder()
+    .setName('grant')
+    .setDescription('Admin: Grant a license to a user')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addUserOption(o => o.setName('discord_user').setDescription('Discord user').setRequired(true))
+    .addIntegerOption(o => o.setName('roblox_id').setDescription('Roblox numeric UserId').setRequired(true))
+    .addStringOption(o => o.setName('product').setDescription('Product ID (default: default)')),
+  new SlashCommandBuilder()
+    .setName('revoke')
+    .setDescription('Admin: Revoke all active licenses for a Discord user')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addUserOption(o => o.setName('discord_user').setDescription('Discord user').setRequired(true))
+].map(c => c.toJSON());
+
+client.once('ready', async () => {
+  console.log(`Logged in as ${client.user.tag}`);
+  const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
+  await rest.put(Routes.applicationCommands(DISCORD_CLIENT_ID), { body: commands });
+  console.log('Slash commands registered.');
+});
+
+client.on('interactionCreate', async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
+
+  if (interaction.commandName === 'link') {
+    await interaction.deferReply({ ephemeral: true });
+    const username = interaction.options.getString('username', true).trim();
+
+    const rbxRes = await fetch('https://users.roblox.com/v1/usernames/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ usernames: [username], excludeBannedUsers: true })
+    });
+    const rbxJson = await rbxRes.json();
+    const user = rbxJson.data && rbxJson.data[0];
+
+    if (!user) {
+      return interaction.editReply(`Could not find Roblox user **${username}**.`);
+    }
+
+    const code = `RBX-${Math.floor(1000 + Math.random() * 9000)}`;
+    const { error } = await supabase.from('pending_links').upsert({
+      discord_user_id: interaction.user.id,
+      roblox_user_id: user.id,
+      roblox_username: user.name,
+      verification_code: code
+    });
+
+    if (error) return interaction.editReply('Database error creating link request.');
+
+    return interaction.editReply(
+      `Found **${user.name}** (\`${user.id}\`).\n1. Paste \`${code}\` anywhere in your Roblox **About/Bio**.\n2. Run \`/confirm\` here.`
+    );
+  }
+
+  if (interaction.commandName === 'confirm') {
+    await interaction.deferReply({ ephemeral: true });
+    const { data: pending } = await supabase
+      .from('pending_links')
+      .select('*')
+      .eq('discord_user_id', interaction.user.id)
+      .single();
+
+    if (!pending) {
+      return interaction.editReply('No pending link found. Run `/link <username>` first.');
+    }
+
+    const profileRes = await fetch(`https://users.roblox.com/v1/users/${pending.roblox_user_id}`);
+    const profile = await profileRes.json();
+
+    if (!profile.description || !profile.description.includes(pending.verification_code)) {
+      return interaction.editReply(
+        `Code \`${pending.verification_code}\` was not found in **${pending.roblox_username}**'s bio yet.`
+      );
+    }
+
+    await supabase.from('pending_links').delete().eq('discord_user_id', interaction.user.id);
+    return interaction.editReply(
+      `Verified! Your Discord is linked to **${pending.roblox_username}** (\`${pending.roblox_user_id}\`). You can remove the code from your bio now.`
+    );
+  }
+
+  if (interaction.commandName === 'grant') {
+    await interaction.deferReply({ ephemeral: true });
+    const targetUser = interaction.options.getUser('discord_user', true);
+    const robloxId = interaction.options.getInteger('roblox_id', true);
+    const product = interaction.options.getString('product') || 'default';
+
+    const { error } = await supabase.from('licenses').insert({
+      discord_user_id: targetUser.id,
+      roblox_user_id: robloxId,
+      product_id: product,
+      status: 'active'
+    });
+
+    if (error) return interaction.editReply('Failed to grant license in database.');
+    return interaction.editReply(`Granted **${product}** license to <@${targetUser.id}> (Roblox ID: \`${robloxId}\`).`);
+  }
+
+  if (interaction.commandName === 'revoke') {
+    await interaction.deferReply({ ephemeral: true });
+    const targetUser = interaction.options.getUser('discord_user', true);
+
+    const { error } = await supabase
+      .from('licenses')
+      .update({ status: 'revoked' })
+      .eq('discord_user_id', targetUser.id)
+      .eq('status', 'active');
+
+    if (error) return interaction.editReply('Failed to revoke license.');
+    return interaction.editReply(`Revoked active licenses for <@${targetUser.id}>.`);
+  }
+});
+
+client.login(DISCORD_TOKEN);
