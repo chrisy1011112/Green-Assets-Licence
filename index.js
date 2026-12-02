@@ -25,13 +25,6 @@ const GITHUB_PRODUCTS_URL =
   process.env.GITHUB_PRODUCTS_URL ||
   `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/products.json`;
 
-const ADMIN_DISCORD_IDS = new Set(
-  String(process.env.ADMIN_DISCORD_IDS || "")
-    .split(",")
-    .map((id) => id.trim())
-    .filter(Boolean)
-);
-
 if (!DISCORD_TOKEN || !DISCORD_CLIENT_ID || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   console.error("Missing required environment variables (DISCORD_TOKEN, DISCORD_CLIENT_ID, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY).");
   process.exit(1);
@@ -163,12 +156,10 @@ async function deliverProductDm(discordUserId, productId, meta = {}) {
 }
 
 function isBotAdmin(interaction) {
-  const hasGuildAdmin = Boolean(
+  return Boolean(
     interaction.memberPermissions &&
       interaction.memberPermissions.has(PermissionFlagsBits.Administrator)
   );
-  const inAllowList = ADMIN_DISCORD_IDS.has(interaction.user.id);
-  return hasGuildAdmin || inAllowList;
 }
 
 // --- HTTP API Routes ---
