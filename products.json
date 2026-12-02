@@ -1,0 +1,14 @@
+{
+  "products": {
+    "green-assets-licence": {
+      "name": "Green Assets Licence",
+      "description": "Core asset licence for Green-Assets-Licence.",
+      "file_path": "files/green-assets-licence.rbxm"
+    },
+    "marshalling-wands": {
+      "name": "Marshalling Wands",
+      "description": "Interactive marshalling wands tool for Roblox.",
+      "file_path": "files/marshalling-wands.rbxm"
+    }
+  }
+}
