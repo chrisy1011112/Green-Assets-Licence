@@ -3,6 +3,7 @@ const { createClient } = require('@supabase/supabase-js');
 const {
   Client,
   GatewayIntentBits,
+  MessageFlags,
   REST,
   Routes,
   SlashCommandBuilder,
@@ -20,6 +21,17 @@ const {
 
 const DEFAULT_PRODUCT_ID = 'green-assets-licence';
 const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY);
+
+function formatDbError(err) {
+  if (!err) return 'Unknown error';
+  return JSON.stringify({
+    message: err.message || '',
+    code: err.code || null,
+    status: err.status || null,
+    details: err.details || null,
+    hint: err.hint || null
+  });
+}
 
 // --- 1. EXPRESS API FOR ROBLOX ---
 const app = express();
@@ -54,7 +66,7 @@ app.post('/verify', async (req, res) => {
     .limit(1);
 
   if (error) {
-    console.error('Verify DB error:', error);
+    console.error('Verify DB error:', formatDbError(error));
     return res.status(500).json({ valid: false, reason: 'db_error' });
   }
 
@@ -89,7 +101,7 @@ const commands = [
     .addUserOption(o => o.setName('discord_user').setDescription('Discord user').setRequired(true))
 ].map(c => c.toJSON());
 
-client.once('ready', async () => {
+client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
   const rest = new REST({ version: '10' }).setToken(DISCORD_TOKEN);
   await rest.put(Routes.applicationCommands(DISCORD_CLIENT_ID), { body: commands });
@@ -100,41 +112,46 @@ client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
   if (interaction.commandName === 'link') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const username = interaction.options.getString('username', true).trim();
 
-    const rbxRes = await fetch('https://users.roblox.com/v1/usernames/users', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ usernames: [username], excludeBannedUsers: true })
-    });
-    const rbxJson = await rbxRes.json();
-    const user = rbxJson.data && rbxJson.data[0];
+    try {
+      const rbxRes = await fetch('https://users.roblox.com/v1/usernames/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernames: [username], excludeBannedUsers: true })
+      });
+      const rbxJson = await rbxRes.json();
+      const user = rbxJson.data && rbxJson.data[0];
 
-    if (!user) {
-      return interaction.editReply(`Could not find Roblox user **${username}**.`);
+      if (!user) {
+        return interaction.editReply(`Could not find Roblox user **${username}**.`);
+      }
+
+      const code = `RBX-${Math.floor(1000 + Math.random() * 9000)}`;
+      const { error } = await supabase.from('pending_links').upsert({
+        discord_user_id: interaction.user.id,
+        roblox_user_id: user.id,
+        roblox_username: user.name,
+        verification_code: code
+      });
+
+      if (error) {
+        console.error('Supabase pending_links upsert error:', formatDbError(error));
+        return interaction.editReply(`Database error creating link request: ${error.message || error.code || 'check Render logs'}`);
+      }
+
+      return interaction.editReply(
+        `Found **${user.name}** (\`${user.id}\`).\n1. Paste \`${code}\` anywhere in your Roblox **About/Bio**.\n2. Run \`/confirm\` here.`
+      );
+    } catch (err) {
+      console.error('/link unexpected error:', err);
+      return interaction.editReply('Unexpected error while processing `/link`.');
     }
-
-    const code = `RBX-${Math.floor(1000 + Math.random() * 9000)}`;
-    const { error } = await supabase.from('pending_links').upsert({
-      discord_user_id: interaction.user.id,
-      roblox_user_id: user.id,
-      roblox_username: user.name,
-      verification_code: code
-    });
-
-    if (error) {
-      console.error('Supabase pending_links upsert error:', error);
-      return interaction.editReply(`Database error creating link request: ${error.message}`);
-    }
-
-    return interaction.editReply(
-      `Found **${user.name}** (\`${user.id}\`).\n1. Paste \`${code}\` anywhere in your Roblox **About/Bio**.\n2. Run \`/confirm\` here.`
-    );
   }
 
   if (interaction.commandName === 'confirm') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const { data: pending, error: selectError } = await supabase
       .from('pending_links')
       .select('*')
@@ -143,7 +160,7 @@ client.on('interactionCreate', async (interaction) => {
 
     if (selectError || !pending) {
       if (selectError && selectError.code !== 'PGRST116') {
-        console.error('Supabase pending_links select error:', selectError);
+        console.error('Supabase pending_links select error:', formatDbError(selectError));
       }
       return interaction.editReply('No pending link found. Run `/link <username>` first.');
     }
@@ -163,7 +180,7 @@ client.on('interactionCreate', async (interaction) => {
       .eq('discord_user_id', interaction.user.id);
 
     if (deleteError) {
-      console.error('Supabase pending_links delete error:', deleteError);
+      console.error('Supabase pending_links delete error:', formatDbError(deleteError));
     }
 
     return interaction.editReply(
@@ -172,7 +189,7 @@ client.on('interactionCreate', async (interaction) => {
   }
 
   if (interaction.commandName === 'grant') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const targetUser = interaction.options.getUser('discord_user', true);
     const robloxId = interaction.options.getInteger('roblox_id', true);
     const product = interaction.options.getString('product') || DEFAULT_PRODUCT_ID;
@@ -185,14 +202,14 @@ client.on('interactionCreate', async (interaction) => {
     });
 
     if (error) {
-      console.error('Supabase licenses insert error:', error);
-      return interaction.editReply(`Failed to grant license in database: ${error.message}`);
+      console.error('Supabase licenses insert error:', formatDbError(error));
+      return interaction.editReply(`Failed to grant license in database: ${error.message || error.code || 'check Render logs'}`);
     }
     return interaction.editReply(`Granted **${product}** license to <@${targetUser.id}> (Roblox ID: \`${robloxId}\`).`);
   }
 
   if (interaction.commandName === 'revoke') {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const targetUser = interaction.options.getUser('discord_user', true);
 
     const { error } = await supabase
@@ -202,8 +219,8 @@ client.on('interactionCreate', async (interaction) => {
       .eq('status', 'active');
 
     if (error) {
-      console.error('Supabase licenses revoke error:', error);
-      return interaction.editReply(`Failed to revoke license: ${error.message}`);
+      console.error('Supabase licenses revoke error:', formatDbError(error));
+      return interaction.editReply(`Failed to revoke license: ${error.message || error.code || 'check Render logs'}`);
     }
     return interaction.editReply(`Revoked active licenses for <@${targetUser.id}>.`);
   }
