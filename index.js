@@ -129,7 +129,42 @@ process.on('uncaughtException', (err) => {
   console.error('[UNCAUGHT EXCEPTION] Fatal crash:', err);
 });
 
-// --- 1. EXPRESS API + ROBLOX OAUTH CALLBACK ---
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+
+async function dmProductToDiscordUser(
+  discordUserId,
+  productId,
+  robloxUsername,
+  robloxUserId,
+  sourceLabel = 'License Granted'
+) {
+  const { product, attachment } = getProductAttachment(productId);
+  if (!product || !attachment) return false;
+
+  try {
+    const user = await client.users.fetch(discordUserId);
+    await user.send({
+      embeds: [
+        buildEmbed({
+          title: `${sourceLabel}: ${product.name || productId}`,
+          description: product.description || 'Your licensed asset file is attached below.',
+          color: COLORS.SUCCESS,
+          fields: [
+            { name: 'Product ID', value: `\`${productId}\``, inline: true },
+            { name: 'Roblox Account', value: `${robloxUsername} (\`${robloxUserId}\`)`, inline: true }
+          ]
+        })
+      ],
+      files: [attachment]
+    });
+    return true;
+  } catch (err) {
+    console.warn(`[DM DELIVERY] Could not DM Discord user ${discordUserId} for ${productId}:`, err.message);
+    return false;
+  }
+}
+
+// --- 1. EXPRESS API + ROBLOX OAUTH + ROBUX PURCHASE WEBHOOK ---
 const app = express();
 app.use(express.json());
 
@@ -148,6 +183,132 @@ app.get('/health', async (_req, res) => {
     return res.status(503).json({ ok: false, broken: 'supabase', error: error.message || error.code });
   }
   return res.status(200).json({ ok: true });
+});
+
+app.get('/link-status', async (req, res) => {
+  try {
+    const auth = req.headers.authorization || '';
+    if (auth !== `Bearer ${ROBLOX_API_SECRET.trim()}`) {
+      return res.status(401).json({ linked: false, reason: 'unauthorized' });
+    }
+
+    const robloxUserId = Number(req.query.roblox_user_id);
+    if (!robloxUserId) {
+      return res.status(400).json({ linked: false, reason: 'missing_roblox_user_id' });
+    }
+
+    const { data, error } = await supabase
+      .from('linked_accounts')
+      .select('discord_user_id, roblox_username')
+      .eq('roblox_user_id', robloxUserId)
+      .single();
+
+    if (error && error.code !== 'PGRST116') {
+      console.error('[LINK-STATUS] Supabase lookup failed:', formatDbError(error));
+      return res.status(500).json({ linked: false, reason: 'db_error' });
+    }
+
+    if (!data) {
+      return res.status(200).json({ linked: false, reason: 'not_linked' });
+    }
+
+    return res.status(200).json({
+      linked: true,
+      discord_user_id: data.discord_user_id,
+      roblox_username: data.roblox_username
+    });
+  } catch (err) {
+    console.error('[LINK-STATUS] Unexpected crash:', err);
+    return res.status(500).json({ linked: false, reason: 'server_error' });
+  }
+});
+
+app.post('/purchase', async (req, res) => {
+  try {
+    const auth = req.headers.authorization || '';
+    if (auth !== `Bearer ${ROBLOX_API_SECRET.trim()}`) {
+      console.warn('[PURCHASE] Unauthorized request rejected');
+      return res.status(401).json({ ok: false, reason: 'unauthorized' });
+    }
+
+    const robloxUserId = Number(req.body.roblox_user_id);
+    const robloxUsername = String(req.body.roblox_username || robloxUserId);
+    const productId = String(req.body.product_id || '').trim();
+    const receiptId = String(req.body.receipt_id || '').trim();
+
+    if (!robloxUserId || !productId || !receiptId) {
+      return res.status(400).json({ ok: false, reason: 'missing_fields' });
+    }
+
+    // 1. Require linked Discord account before allowing purchase
+    const { data: linked, error: linkErr } = await supabase
+      .from('linked_accounts')
+      .select('discord_user_id, roblox_username')
+      .eq('roblox_user_id', robloxUserId)
+      .single();
+
+    if (linkErr && linkErr.code !== 'PGRST116') {
+      console.error('[PURCHASE] Linked account check failed:', formatDbError(linkErr));
+      return res.status(500).json({ ok: false, reason: 'db_error', detail: linkErr.message || linkErr.code });
+    }
+
+    if (!linked || !linked.discord_user_id) {
+      return res.status(403).json({
+        ok: false,
+        reason: 'not_linked',
+        message: 'You must link your Roblox account with /link in Discord before purchasing.'
+      });
+    }
+
+    // 2. Prevent duplicate grants for the same Roblox receipt
+    const { data: existingReceipt, error: receiptCheckErr } = await supabase
+      .from('licenses')
+      .select('id')
+      .eq('receipt_id', receiptId)
+      .limit(1);
+
+    if (receiptCheckErr) {
+      console.error('[PURCHASE] Receipt lookup failed:', formatDbError(receiptCheckErr));
+      return res.status(500).json({ ok: false, reason: 'db_error', detail: receiptCheckErr.message || receiptCheckErr.code });
+    }
+
+    if (Array.isArray(existingReceipt) && existingReceipt.length > 0) {
+      return res.status(200).json({ ok: true, status: 'already_processed', linked: true });
+    }
+
+    // 3. Insert active license
+    const { error: insertErr } = await supabase.from('licenses').insert({
+      discord_user_id: linked.discord_user_id,
+      roblox_user_id: robloxUserId,
+      product_id: productId,
+      receipt_id: receiptId,
+      status: 'active'
+    });
+
+    if (insertErr) {
+      console.error('[PURCHASE] Supabase insert failed:', formatDbError(insertErr));
+      return res.status(500).json({ ok: false, reason: 'db_error', detail: insertErr.message || insertErr.code });
+    }
+
+    // 4. DM the buyer their product file
+    const dmSent = await dmProductToDiscordUser(
+      linked.discord_user_id,
+      productId,
+      linked.roblox_username || robloxUsername,
+      robloxUserId,
+      'Robux Purchase Confirmed'
+    );
+
+    console.log(`[PURCHASE SUCCESS] Roblox ${robloxUsername} (${robloxUserId}) bought '${productId}' (receipt: ${receiptId})`);
+    return res.status(200).json({
+      ok: true,
+      linked: true,
+      dm_sent: dmSent
+    });
+  } catch (err) {
+    console.error('[PURCHASE] Unexpected crash:', err);
+    return res.status(500).json({ ok: false, reason: 'server_error', detail: err.message });
+  }
 });
 
 app.get('/oauth/callback', async (req, res) => {
@@ -235,6 +396,28 @@ app.get('/oauth/callback', async (req, res) => {
         .send(`Something broke saving your link to Supabase: ${linkErr.message || linkErr.code || 'check Render logs'}`);
     }
 
+    // Attach discord_user_id to any existing active licenses for this Roblox user if needed
+    const { data: claimedLicenses } = await supabase
+      .from('licenses')
+      .update({ discord_user_id: pending.discord_user_id })
+      .eq('roblox_user_id', robloxUserId)
+      .is('discord_user_id', null)
+      .eq('status', 'active')
+      .select('product_id');
+
+    if (Array.isArray(claimedLicenses) && claimedLicenses.length > 0) {
+      const uniqueClaimed = [...new Set(claimedLicenses.map((r) => r.product_id))];
+      for (const productId of uniqueClaimed) {
+        await dmProductToDiscordUser(
+          pending.discord_user_id,
+          productId,
+          robloxUsername,
+          robloxUserId,
+          'License Synced'
+        );
+      }
+    }
+
     const { error: delErr } = await supabase.from('pending_links').delete().eq('state', String(state));
     if (delErr) {
       console.warn('[OAUTH CALLBACK] Non-fatal warning deleting used pending_links row:', formatDbError(delErr));
@@ -288,8 +471,6 @@ app.post('/verify', async (req, res) => {
 app.listen(PORT, () => console.log(`Green-Assets-Licence API running on port ${PORT}`));
 
 // --- 2. DISCORD BOT ---
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
-
 const commands = [
   new SlashCommandBuilder()
     .setName('link')
@@ -402,7 +583,7 @@ client.on('interactionCreate', async (interaction) => {
             color: COLORS.INFO,
             fields: [
               { name: 'Permissions Requested', value: '`openid`, `profile` (User ID & Username only)', inline: true },
-              { name: 'Next Step', value: 'Complete login in your browser, then run `/profile`.', inline: true }
+              { name: 'Next Step', value: 'Complete login in your browser, then run `/profile` or `/download`.', inline: true }
             ]
           })
         ]
