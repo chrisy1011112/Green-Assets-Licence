@@ -1,0 +1,13 @@
+{
+  "name": "roblox-license-bot",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.45.0",
+    "discord.js": "^14.16.3",
+    "express": "^4.21.0"
+  }
+}
