@@ -230,6 +230,10 @@ const commands = [
     .setName('link')
     .setDescription('Get a Roblox login link to verify your account'),
   new SlashCommandBuilder()
+    .setName('licenses')
+    .setDescription('List active licensed products for yourself or another user (Admin)')
+    .addUserOption((o) => o.setName('discord_user').setDescription('Discord user to check (Admin only)')),
+  new SlashCommandBuilder()
     .setName('grant')
     .setDescription('Admin: Grant a Green-Assets-Licence to a linked Discord user')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
@@ -286,6 +290,63 @@ client.on('interactionCreate', async (interaction) => {
 
       return interaction.editReply(
         `Click here to log in with Roblox and link your account:\n${authUrl.toString()}`
+      );
+    }
+
+    if (interaction.commandName === 'licenses') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      const requestedUser = interaction.options.getUser('discord_user');
+      const isAdmin = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+
+      if (requestedUser && requestedUser.id !== interaction.user.id && !isAdmin) {
+        return interaction.editReply('Only administrators can view licenses for other users.');
+      }
+
+      const targetUser = requestedUser || interaction.user;
+
+      const [{ data: linked, error: linkErr }, { data: rows, error: licErr }] = await Promise.all([
+        supabase
+          .from('linked_accounts')
+          .select('roblox_user_id, roblox_username')
+          .eq('discord_user_id', targetUser.id)
+          .single(),
+        supabase
+          .from('licenses')
+          .select('product_id, roblox_user_id, created_at')
+          .eq('discord_user_id', targetUser.id)
+          .eq('status', 'active')
+      ]);
+
+      if (linkErr && linkErr.code !== 'PGRST116') {
+        console.error('[/licenses] Supabase linked_accounts lookup failed:', formatDbError(linkErr));
+        return interaction.editReply(
+          `Something broke checking linked account: \`${linkErr.message || linkErr.code || 'check Render logs'}\``
+        );
+      }
+
+      if (licErr) {
+        console.error('[/licenses] Supabase licenses lookup failed:', formatDbError(licErr));
+        return interaction.editReply(
+          `Something broke fetching licenses: \`${licErr.message || licErr.code || 'check Render logs'}\``
+        );
+      }
+
+      const linkedLine = linked
+        ? `**Linked Roblox:** ${linked.roblox_username} (\`${linked.roblox_user_id}\`)`
+        : '**Linked Roblox:** Not linked yet (run `/link`)';
+
+      if (!rows || rows.length === 0) {
+        return interaction.editReply(
+          `Licenses for <@${targetUser.id}>\n${linkedLine}\n**Active Products:** None`
+        );
+      }
+
+      const uniqueProducts = [...new Set(rows.map((r) => r.product_id))];
+      const productList = uniqueProducts.map((p) => `• \`${p}\``).join('\n');
+
+      return interaction.editReply(
+        `Licenses for <@${targetUser.id}>\n${linkedLine}\n**Active Products (${uniqueProducts.length}):**\n${productList}`
       );
     }
 
