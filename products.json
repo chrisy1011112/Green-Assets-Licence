@@ -5,14 +5,16 @@
       "description": "Free starter licence for Green-Assets-Licence.",
       "file_path": "files/green-assets-licence.rbxm",
       "dev_product_id": 0,
-      "price_robux": 0
+      "price_robux": 0,
+      "image_id": ""
     },
     "marshalling-wands": {
       "name": "Marshalling Wands",
       "description": "Interactive marshalling wands tool for Roblox.",
       "file_path": "files/marshalling-wands.rbxm",
       "dev_product_id": 9876543210,
-      "price_robux": 250
+      "price_robux": 250,
+      "image_id": "rbxassetid://1234567890"
     }
   }
 }
