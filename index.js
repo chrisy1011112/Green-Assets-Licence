@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 const {
@@ -11,11 +12,17 @@ const {
 } = require("discord.js");
 
 const PORT = process.env.PORT || 3000;
+const BASE_URL = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const API_SECRET = process.env.API_SECRET;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
+const STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || "assets";
+const PRODUCTS_URL =
+  process.env.PRODUCTS_URL ||
+  "https://raw.githubusercontent.com/chrisy1011112/Green-Assets-Licence/main/products.json";
+const DOWNLOAD_TTL_HOURS = Number(process.env.DOWNLOAD_TTL_HOURS || 24);
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 const app = express();
@@ -24,6 +31,60 @@ app.use(express.json());
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
 });
+
+async function fetchProductMetadata(productId, productInfo) {
+  let catalogEntry = null;
+  try {
+    const resp = await fetch(PRODUCTS_URL);
+    if (resp.ok) {
+      const json = await resp.json();
+      catalogEntry = json?.products?.[productId] || null;
+    }
+  } catch {
+    catalogEntry = null;
+  }
+
+  const merged = {
+    ...(catalogEntry || {}),
+    ...(productInfo || {}),
+  };
+
+  const rawStorage =
+    merged.storage_path || merged.download_url || merged.file_url || merged.asset_url || "";
+  const storagePath = typeof rawStorage === "string" ? rawStorage.trim() : "";
+
+  return {
+    name: merged.name || productId,
+    price_robux: typeof merged.price_robux === "number" ? merged.price_robux : undefined,
+    file_path: storagePath || merged.file_path || "",
+    storage_path: storagePath,
+  };
+}
+
+async function createOneTimeDownloadLink(recipientRobloxId, productId, resolvedMeta) {
+  const storagePath = resolvedMeta?.storage_path || "";
+  if (!storagePath) {
+    return null;
+  }
+
+  const token = crypto.randomBytes(24).toString("hex");
+  const expiresAt = new Date(Date.now() + DOWNLOAD_TTL_HOURS * 60 * 60 * 1000).toISOString();
+
+  const { error } = await supabase.from("one_time_downloads").insert({
+    token,
+    roblox_user_id: Number(recipientRobloxId),
+    product_id: String(productId),
+    download_url: storagePath,
+    expires_at: expiresAt,
+  });
+
+  if (error) {
+    console.error("[OneTimeDownload] Insert error:", error.message);
+    return null;
+  }
+
+  return `${BASE_URL}/download/${token}`;
+}
 
 function createLicenseEmbed({
   title,
@@ -36,6 +97,7 @@ function createLicenseEmbed({
   recipientUsername,
   filePath,
   priceRobux,
+  oneTimeDownloadUrl,
   footerText = "Green Assets Licence System",
 }) {
   const embed = new EmbedBuilder()
@@ -83,8 +145,16 @@ function createLicenseEmbed({
 
   if (filePath) {
     fields.push({
-      name: "Asset Path",
+      name: "Asset File",
       value: `\`${filePath}\``,
+      inline: false,
+    });
+  }
+
+  if (oneTimeDownloadUrl) {
+    fields.push({
+      name: "One-Time Download Link",
+      value: `[Download Now (Single Use)](${oneTimeDownloadUrl})\nExpires in ${DOWNLOAD_TTL_HOURS}h • Can only be used once.`,
       inline: false,
     });
   }
@@ -120,7 +190,14 @@ async function resolveRobloxUserId(input) {
   return data?.data?.[0]?.id || null;
 }
 
-async function deliverProductDm(recipientRobloxId, recipientUsername, buyerRobloxId, productId, productInfo) {
+async function deliverProductDm(
+  recipientRobloxId,
+  recipientUsername,
+  buyerRobloxId,
+  productId,
+  resolvedMeta,
+  oneTimeDownloadUrl
+) {
   const { data: linkRow } = await supabase
     .from("linked_accounts")
     .select("discord_user_id")
@@ -137,16 +214,17 @@ async function deliverProductDm(recipientRobloxId, recipientUsername, buyerRoblo
     const embed = createLicenseEmbed({
       title: isGift ? "Gift License Delivered" : "License Delivered",
       description: isGift
-        ? `You received a license gift for **${productInfo?.name || productId}**.`
-        : `Thank you for your license for **${productInfo?.name || productId}**.`,
+        ? `You received a license gift for **${resolvedMeta?.name || productId}**.`
+        : `Thank you for your license for **${resolvedMeta?.name || productId}**.`,
       color: isGift ? 0x3b82f6 : 0x22c55e,
       productId,
-      productName: productInfo?.name,
+      productName: resolvedMeta?.name,
       buyerRobloxId,
       recipientRobloxId,
       recipientUsername,
-      filePath: productInfo?.file_path,
-      priceRobux: productInfo?.price_robux,
+      filePath: resolvedMeta?.file_path,
+      priceRobux: resolvedMeta?.price_robux,
+      oneTimeDownloadUrl,
     });
     await user.send({
       embeds: [embed],
@@ -156,6 +234,61 @@ async function deliverProductDm(recipientRobloxId, recipientUsername, buyerRoblo
     return { dmSent: false, reason: err?.message || "dm_failed" };
   }
 }
+
+// One-time download route: consumes token and generates a 60-second Supabase Storage signed URL
+app.get("/download/:token", async (req, res) => {
+  const token = String(req.params.token || "").trim();
+  if (!/^[a-f0-9]{48}$/.test(token)) {
+    return res.status(400).send("Invalid download link.");
+  }
+
+  const { data: row, error } = await supabase
+    .from("one_time_downloads")
+    .select("token, download_url, expires_at, used_at")
+    .eq("token", token)
+    .maybeSingle();
+
+  if (error || !row) {
+    return res.status(404).send("Download link not found.");
+  }
+
+  if (row.used_at) {
+    return res.status(410).send("This one-time download link has already been used.");
+  }
+
+  if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+    return res.status(410).send("This one-time download link has expired.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data: updated, error: updateErr } = await supabase
+    .from("one_time_downloads")
+    .update({ used_at: nowIso })
+    .eq("token", token)
+    .is("used_at", null)
+    .select("download_url")
+    .maybeSingle();
+
+  if (updateErr || !updated?.download_url) {
+    return res.status(410).send("This one-time download link has already been used.");
+  }
+
+  const storedPath = String(updated.download_url).trim();
+  if (/^https?:\/\//i.test(storedPath)) {
+    return res.redirect(302, storedPath);
+  }
+
+  const { data: signed, error: signErr } = await supabase.storage
+    .from(STORAGE_BUCKET)
+    .createSignedUrl(storedPath, 60, { download: true });
+
+  if (signErr || !signed?.signedUrl) {
+    console.error("[Storage] Signed URL error:", signErr?.message || "unknown");
+    return res.status(500).send("Could not generate download link.");
+  }
+
+  return res.redirect(302, signed.signedUrl);
+});
 
 app.get("/link-status", requireAuth, async (req, res) => {
   const robloxUserId = Number(req.query.roblox_user_id);
@@ -238,15 +371,27 @@ app.post("/purchase", requireAuth, async (req, res) => {
     return res.status(500).json({ ok: false, detail: error.message });
   }
 
+  const resolvedMeta = await fetchProductMetadata(String(product_id), product_info);
+  const oneTimeDownloadUrl = await createOneTimeDownloadLink(
+    targetId,
+    String(product_id),
+    resolvedMeta
+  );
+
   const dmResult = await deliverProductDm(
     targetId,
     recipient_roblox_username,
     roblox_user_id,
     String(product_id),
-    product_info
+    resolvedMeta,
+    oneTimeDownloadUrl
   );
 
-  return res.json({ ok: true, dm: dmResult });
+  return res.json({
+    ok: true,
+    dm: dmResult,
+    download_url: oneTimeDownloadUrl,
+  });
 });
 
 const slashCommands = [
@@ -418,9 +563,25 @@ client.on("interactionCreate", async (interaction) => {
       return interaction.editReply(`Failed to grant license: ${error.message}`);
     }
 
-    const dmResult = await deliverProductDm(robloxId, rawUser, null, productId, { name: productId });
+    const resolvedMeta = await fetchProductMetadata(productId, null);
+    const oneTimeDownloadUrl = await createOneTimeDownloadLink(
+      robloxId,
+      productId,
+      resolvedMeta
+    );
+    const dmResult = await deliverProductDm(
+      robloxId,
+      rawUser,
+      null,
+      productId,
+      resolvedMeta,
+      oneTimeDownloadUrl
+    );
+
     return interaction.editReply(
-      `Granted \`${productId}\` to \`${robloxId}\`. DM sent: **${dmResult.dmSent ? "Yes" : "No"}**.`
+      `Granted \`${productId}\` to \`${robloxId}\`. DM sent: **${dmResult.dmSent ? "Yes" : "No"}**${
+        oneTimeDownloadUrl ? `\nOne-time link: ${oneTimeDownloadUrl}` : ""
+      }`
     );
   }
 
