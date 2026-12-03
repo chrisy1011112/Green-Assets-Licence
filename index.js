@@ -11,25 +11,120 @@ const {
   EmbedBuilder,
 } = require("discord.js");
 
-const PORT = process.env.PORT || 3000;
-const BASE_URL = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, "");
-const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.CLIENT_ID;
-const API_SECRET = process.env.API_SECRET;
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
-const STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || "assets";
+const PORT = Number(process.env.PORT || 3000);
+const BASE_URL = String(process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(
+  /\/+$/,
+  ""
+);
+const DISCORD_TOKEN = String(process.env.DISCORD_TOKEN || "").trim();
+const CLIENT_ID = String(process.env.CLIENT_ID || "").trim();
+const OWNER_DISCORD_ID = String(
+  process.env.OWNER_DISCORD_ID || process.env.ADMIN_DISCORD_ID || ""
+).trim();
+const API_SECRET = String(process.env.API_SECRET || "").trim();
+const SUPABASE_URL = String(process.env.SUPABASE_URL || "").trim();
+const SUPABASE_SERVICE_KEY = String(process.env.SUPABASE_SERVICE_KEY || "").trim();
+const STORAGE_BUCKET = String(process.env.SUPABASE_STORAGE_BUCKET || "assets").trim() || "assets";
 const PRODUCTS_URL =
-  process.env.PRODUCTS_URL ||
+  String(process.env.PRODUCTS_URL || "").trim() ||
   "https://raw.githubusercontent.com/chrisy1011112/Green-Assets-Licence/main/products.json";
-const DOWNLOAD_TTL_HOURS = Number(process.env.DOWNLOAD_TTL_HOURS || 24);
+const DOWNLOAD_TTL_HOURS = Math.max(1, Number(process.env.DOWNLOAD_TTL_HOURS || 24) || 24);
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+let client = null;
+let supabase = null;
+let discordReady = false;
+const pendingErrorAlerts = [];
+
+function formatErrorReason(err) {
+  if (!err) return "Unknown error";
+  if (typeof err === "string") return err;
+  const msg = err.message || String(err);
+  const stack = err.stack ? `\n\`\`\`\n${String(err.stack).slice(0, 900)}\n\`\`\`` : "";
+  return `${msg}${stack}`;
+}
+
+async function sendOwnerErrorDm(contextLabel, err) {
+  const reasonText = formatErrorReason(err);
+  console.error(`[ErrorAlert:${contextLabel}]`, reasonText);
+
+  if (!OWNER_DISCORD_ID) {
+    return;
+  }
+
+  const embed = new EmbedBuilder()
+    .setTitle("System Failure Alert")
+    .setDescription(`**Context:** \`${contextLabel}\`\n**Reason:** ${reasonText.slice(0, 1800)}`)
+    .setColor(0xef4444)
+    .setTimestamp()
+    .setFooter({ text: "Green Assets Licence System" });
+
+  if (!client || !discordReady) {
+    if (pendingErrorAlerts.length < 25) {
+      pendingErrorAlerts.push(embed);
+    }
+    return;
+  }
+
+  try {
+    const ownerUser = await client.users.fetch(OWNER_DISCORD_ID);
+    await ownerUser.send({ embeds: [embed] });
+  } catch (dmErr) {
+    console.error("[ErrorAlert] Failed to DM owner:", dmErr?.message || dmErr);
+  }
+}
+
+async function flushPendingErrorAlerts() {
+  if (!OWNER_DISCORD_ID || !client || !discordReady || pendingErrorAlerts.length === 0) {
+    return;
+  }
+  try {
+    const ownerUser = await client.users.fetch(OWNER_DISCORD_ID);
+    while (pendingErrorAlerts.length > 0) {
+      const nextEmbed = pendingErrorAlerts.shift();
+      await ownerUser.send({ embeds: [nextEmbed] }).catch(() => {});
+    }
+  } catch (err) {
+    console.error("[ErrorAlert] Flush failed:", err?.message || err);
+  }
+}
+
+process.on("unhandledRejection", (reason) => {
+  sendOwnerErrorDm("unhandledRejection", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  sendOwnerErrorDm("uncaughtException", err);
+});
+
+const missingEnv = [];
+if (!SUPABASE_URL) missingEnv.push("SUPABASE_URL");
+if (!SUPABASE_SERVICE_KEY) missingEnv.push("SUPABASE_SERVICE_KEY");
+if (!API_SECRET) missingEnv.push("API_SECRET");
+if (!DISCORD_TOKEN) missingEnv.push("DISCORD_TOKEN");
+if (!CLIENT_ID) missingEnv.push("CLIENT_ID");
+if (!OWNER_DISCORD_ID) missingEnv.push("OWNER_DISCORD_ID");
+
+if (missingEnv.length > 0) {
+  console.warn("[Startup] Missing or optional env vars:", missingEnv.join(", "));
+}
+
+if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
+  console.error(
+    "[Startup] Cannot initialize Supabase client without SUPABASE_URL and SUPABASE_SERVICE_KEY."
+  );
+  process.exit(1);
+}
+
+supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 const app = express();
 app.use(express.json());
 
-const client = new Client({
+client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
+});
+
+client.on("error", (err) => {
+  sendOwnerErrorDm("discordClientError", err);
 });
 
 async function fetchProductMetadata(productId, productInfo) {
@@ -39,9 +134,11 @@ async function fetchProductMetadata(productId, productInfo) {
     if (resp.ok) {
       const json = await resp.json();
       catalogEntry = json?.products?.[productId] || null;
+    } else {
+      await sendOwnerErrorDm("fetchProductMetadata", `HTTP ${resp.status} from ${PRODUCTS_URL}`);
     }
-  } catch {
-    catalogEntry = null;
+  } catch (err) {
+    await sendOwnerErrorDm("fetchProductMetadata", err);
   }
 
   const merged = {
@@ -79,7 +176,7 @@ async function createOneTimeDownloadLink(recipientRobloxId, productId, resolvedM
   });
 
   if (error) {
-    console.error("[OneTimeDownload] Insert error:", error.message);
+    await sendOwnerErrorDm("createOneTimeDownloadLink", error.message);
     return null;
   }
 
@@ -180,14 +277,19 @@ async function resolveRobloxUserId(input) {
   if (/^\d+$/.test(trimmed)) {
     return Number(trimmed);
   }
-  const resp = await fetch("https://users.roblox.com/v1/usernames/users", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ usernames: [trimmed], excludeBannedUsers: false }),
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  return data?.data?.[0]?.id || null;
+  try {
+    const resp = await fetch("https://users.roblox.com/v1/usernames/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ usernames: [trimmed], excludeBannedUsers: false }),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data?.data?.[0]?.id || null;
+  } catch (err) {
+    await sendOwnerErrorDm("resolveRobloxUserId", err);
+    return null;
+  }
 }
 
 async function deliverProductDm(
@@ -198,6 +300,10 @@ async function deliverProductDm(
   resolvedMeta,
   oneTimeDownloadUrl
 ) {
+  if (!discordReady || !client.isReady()) {
+    return { dmSent: false, reason: "discord_not_ready" };
+  }
+
   const { data: linkRow } = await supabase
     .from("linked_accounts")
     .select("discord_user_id")
@@ -231,11 +337,27 @@ async function deliverProductDm(
     });
     return { dmSent: true };
   } catch (err) {
+    await sendOwnerErrorDm(`deliverProductDm:${recipientRobloxId}`, err);
     return { dmSent: false, reason: err?.message || "dm_failed" };
   }
 }
 
-// One-time download route: consumes token and generates a 60-second Supabase Storage signed URL
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "Green Assets Licence System",
+    discordReady,
+  });
+});
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    discordReady,
+    bucket: STORAGE_BUCKET,
+  });
+});
+
 app.get("/download/:token", async (req, res) => {
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{48}$/.test(token)) {
@@ -248,7 +370,12 @@ app.get("/download/:token", async (req, res) => {
     .eq("token", token)
     .maybeSingle();
 
-  if (error || !row) {
+  if (error) {
+    await sendOwnerErrorDm("GET /download/:token select", error.message);
+    return res.status(500).send("Could not verify download link.");
+  }
+
+  if (!row) {
     return res.status(404).send("Download link not found.");
   }
 
@@ -269,7 +396,12 @@ app.get("/download/:token", async (req, res) => {
     .select("download_url")
     .maybeSingle();
 
-  if (updateErr || !updated?.download_url) {
+  if (updateErr) {
+    await sendOwnerErrorDm("GET /download/:token consume", updateErr.message);
+    return res.status(500).send("Could not process download link.");
+  }
+
+  if (!updated?.download_url) {
     return res.status(410).send("This one-time download link has already been used.");
   }
 
@@ -283,7 +415,7 @@ app.get("/download/:token", async (req, res) => {
     .createSignedUrl(storedPath, 60, { download: true });
 
   if (signErr || !signed?.signedUrl) {
-    console.error("[Storage] Signed URL error:", signErr?.message || "unknown");
+    await sendOwnerErrorDm("createSignedUrl", signErr?.message || `Failed to sign ${storedPath}`);
     return res.status(500).send("Could not generate download link.");
   }
 
@@ -294,11 +426,16 @@ app.get("/link-status", requireAuth, async (req, res) => {
   const robloxUserId = Number(req.query.roblox_user_id);
   if (!robloxUserId) return res.json({ linked: false });
 
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("linked_accounts")
     .select("discord_user_id")
     .eq("roblox_user_id", robloxUserId)
     .maybeSingle();
+
+  if (error) {
+    await sendOwnerErrorDm("GET /link-status", error.message);
+    return res.status(500).json({ ok: false, detail: error.message });
+  }
 
   return res.json({ linked: Boolean(data?.discord_user_id) });
 });
@@ -313,6 +450,7 @@ app.get("/owned", requireAuth, async (req, res) => {
     .eq("roblox_user_id", robloxUserId);
 
   if (error) {
+    await sendOwnerErrorDm("GET /owned", error.message);
     return res.status(500).json({ ok: false, detail: error.message });
   }
   const productIds = (data || []).map((r) => String(r.product_id));
@@ -330,6 +468,7 @@ app.get("/ban-status", requireAuth, async (req, res) => {
     .maybeSingle();
 
   if (error) {
+    await sendOwnerErrorDm("GET /ban-status", error.message);
     return res.status(500).json({ ok: false, detail: error.message });
   }
   if (!data) {
@@ -368,6 +507,7 @@ app.post("/purchase", requireAuth, async (req, res) => {
   );
 
   if (error) {
+    await sendOwnerErrorDm("POST /purchase upsert", error.message);
     return res.status(500).json({ ok: false, detail: error.message });
   }
 
@@ -452,231 +592,261 @@ const slashCommands = [
 client.on("interactionCreate", async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
-  if (interaction.commandName === "link") {
-    await interaction.deferReply({ ephemeral: true });
-    const rawUser = interaction.options.getString("roblox_user", true).trim();
-    const robloxId = await resolveRobloxUserId(rawUser);
+  try {
+    if (interaction.commandName === "link") {
+      await interaction.deferReply({ ephemeral: true });
+      const rawUser = interaction.options.getString("roblox_user", true).trim();
+      const robloxId = await resolveRobloxUserId(rawUser);
 
-    if (!robloxId) {
-      return interaction.editReply(`Could not find a Roblox account matching \`${rawUser}\`.`);
+      if (!robloxId) {
+        return interaction.editReply(`Could not find a Roblox account matching \`${rawUser}\`.`);
+      }
+
+      const { error } = await supabase.from("linked_accounts").upsert(
+        {
+          discord_user_id: interaction.user.id,
+          roblox_user_id: robloxId,
+          roblox_username: rawUser,
+        },
+        { onConflict: "discord_user_id" }
+      );
+
+      if (error) {
+        await sendOwnerErrorDm("slash:/link", error.message);
+        return interaction.editReply(`Failed to link account: ${error.message}`);
+      }
+
+      const embed = new EmbedBuilder()
+        .setTitle("Account Linked")
+        .setDescription("Your Discord account is now linked to your Roblox account.")
+        .setColor(0x22c55e)
+        .addFields(
+          { name: "Roblox User ID", value: `\`${robloxId}\``, inline: true },
+          { name: "Input", value: `\`${rawUser}\``, inline: true }
+        )
+        .setTimestamp()
+        .setFooter({ text: "Green Assets Licence System" });
+
+      return interaction.editReply({ embeds: [embed] });
     }
 
-    const { error } = await supabase.from("linked_accounts").upsert(
-      {
-        discord_user_id: interaction.user.id,
+    if (interaction.commandName === "licenses") {
+      await interaction.deferReply({ ephemeral: true });
+
+      const { data: linkRow, error: linkErr } = await supabase
+        .from("linked_accounts")
+        .select("roblox_user_id, roblox_username")
+        .eq("discord_user_id", interaction.user.id)
+        .maybeSingle();
+
+      if (linkErr) {
+        await sendOwnerErrorDm("slash:/licenses link lookup", linkErr.message);
+        return interaction.editReply(`Failed to check linked account: ${linkErr.message}`);
+      }
+
+      if (!linkRow?.roblox_user_id) {
+        return interaction.editReply(
+          "You haven't linked a Roblox account yet. Run `/link <roblox_user>` first."
+        );
+      }
+
+      const { data: licenseRows, error: licErr } = await supabase
+        .from("licenses")
+        .select("product_id, created_at")
+        .eq("roblox_user_id", Number(linkRow.roblox_user_id))
+        .order("created_at", { ascending: false });
+
+      if (licErr) {
+        await sendOwnerErrorDm("slash:/licenses query", licErr.message);
+        return interaction.editReply(`Failed to fetch licenses: ${licErr.message}`);
+      }
+
+      const formattedList =
+        licenseRows && licenseRows.length > 0
+          ? licenseRows
+              .map((row) => {
+                const dateLabel = row.created_at
+                  ? ` (${new Date(row.created_at).toISOString().slice(0, 10)})`
+                  : "";
+                return `• \`${row.product_id}\`${dateLabel}`;
+              })
+              .join("\n")
+          : "No active licenses found for this Roblox account.";
+
+      const embed = new EmbedBuilder()
+        .setTitle("Your Active Licenses")
+        .setDescription(formattedList)
+        .setColor(0x3b82f6)
+        .addFields({
+          name: "Roblox User ID",
+          value: `\`${linkRow.roblox_user_id}\``,
+          inline: true,
+        })
+        .setTimestamp()
+        .setFooter({ text: "Green Assets Licence System" });
+
+      return interaction.editReply({ embeds: [embed] });
+    }
+
+    if (interaction.commandName === "grant") {
+      await interaction.deferReply({ ephemeral: true });
+      const rawUser = interaction.options.getString("roblox_user", true);
+      const productId = interaction.options.getString("product_id", true).trim();
+      const robloxId = await resolveRobloxUserId(rawUser);
+
+      if (!robloxId) {
+        return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
+      }
+
+      const receiptId = `admin_grant_${robloxId}_${productId}_${Date.now()}`;
+      const { error } = await supabase.from("licenses").insert({
         roblox_user_id: robloxId,
-        roblox_username: rawUser,
-      },
-      { onConflict: "discord_user_id" }
-    );
+        product_id: productId,
+        receipt_id: receiptId,
+      });
 
-    if (error) {
-      return interaction.editReply(`Failed to link account: ${error.message}`);
+      if (error) {
+        await sendOwnerErrorDm("slash:/grant", error.message);
+        return interaction.editReply(`Failed to grant license: ${error.message}`);
+      }
+
+      const resolvedMeta = await fetchProductMetadata(productId, null);
+      const oneTimeDownloadUrl = await createOneTimeDownloadLink(
+        robloxId,
+        productId,
+        resolvedMeta
+      );
+      const dmResult = await deliverProductDm(
+        robloxId,
+        rawUser,
+        null,
+        productId,
+        resolvedMeta,
+        oneTimeDownloadUrl
+      );
+
+      return interaction.editReply(
+        `Granted \`${productId}\` to \`${robloxId}\`. DM sent: **${dmResult.dmSent ? "Yes" : "No"}**${
+          oneTimeDownloadUrl ? `\nOne-time link: ${oneTimeDownloadUrl}` : ""
+        }`
+      );
     }
 
-    const embed = new EmbedBuilder()
-      .setTitle("Account Linked")
-      .setDescription("Your Discord account is now linked to your Roblox account.")
-      .setColor(0x22c55e)
-      .addFields(
-        { name: "Roblox User ID", value: `\`${robloxId}\``, inline: true },
-        { name: "Input", value: `\`${rawUser}\``, inline: true }
-      )
-      .setTimestamp()
-      .setFooter({ text: "Green Assets Licence System" });
+    if (interaction.commandName === "revoke") {
+      await interaction.deferReply({ ephemeral: true });
+      const rawUser = interaction.options.getString("roblox_user", true);
+      const productId = interaction.options.getString("product_id", true).trim();
+      const robloxId = await resolveRobloxUserId(rawUser);
 
-    return interaction.editReply({ embeds: [embed] });
-  }
+      if (!robloxId) {
+        return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
+      }
 
-  if (interaction.commandName === "licenses") {
-    await interaction.deferReply({ ephemeral: true });
+      const { error } = await supabase
+        .from("licenses")
+        .delete()
+        .eq("roblox_user_id", robloxId)
+        .eq("product_id", productId);
 
-    const { data: linkRow, error: linkErr } = await supabase
-      .from("linked_accounts")
-      .select("roblox_user_id, roblox_username")
-      .eq("discord_user_id", interaction.user.id)
-      .maybeSingle();
+      if (error) {
+        await sendOwnerErrorDm("slash:/revoke", error.message);
+        return interaction.editReply(`Failed to revoke license: ${error.message}`);
+      }
 
-    if (linkErr) {
-      return interaction.editReply(`Failed to check linked account: ${linkErr.message}`);
+      return interaction.editReply(
+        `Revoked \`${productId}\` from \`${robloxId}\`. In-game sync will update within 20 seconds.`
+      );
     }
 
-    if (!linkRow?.roblox_user_id) {
-      return interaction.editReply("You haven't linked a Roblox account yet. Run `/link <roblox_user>` first.");
+    if (interaction.commandName === "ban") {
+      await interaction.deferReply({ ephemeral: true });
+      const rawUser = interaction.options.getString("roblox_user", true);
+      const reason = interaction.options.getString("reason") || "Banned by administrator";
+      const allowWithLicense = interaction.options.getBoolean("allow_with_license") ?? true;
+      const robloxId = await resolveRobloxUserId(rawUser);
+
+      if (!robloxId) {
+        return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
+      }
+
+      const { error } = await supabase.from("banned_users").upsert(
+        {
+          roblox_user_id: robloxId,
+          roblox_username: rawUser,
+          reason,
+          allow_with_license: allowWithLicense,
+          banned_by_discord_id: interaction.user.id,
+        },
+        { onConflict: "roblox_user_id" }
+      );
+
+      if (error) {
+        await sendOwnerErrorDm("slash:/ban", error.message);
+        return interaction.editReply(`Failed to ban user: ${error.message}`);
+      }
+
+      return interaction.editReply(
+        `Banned \`${robloxId}\` (allow with license: **${allowWithLicense ? "Yes" : "No"}**). Reason: *${reason}*.`
+      );
     }
 
-    const { data: licenseRows, error: licErr } = await supabase
-      .from("licenses")
-      .select("product_id, created_at")
-      .eq("roblox_user_id", Number(linkRow.roblox_user_id))
-      .order("created_at", { ascending: false });
+    if (interaction.commandName === "unban") {
+      await interaction.deferReply({ ephemeral: true });
+      const rawUser = interaction.options.getString("roblox_user", true);
+      const robloxId = await resolveRobloxUserId(rawUser);
 
-    if (licErr) {
-      return interaction.editReply(`Failed to fetch licenses: ${licErr.message}`);
+      if (!robloxId) {
+        return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
+      }
+
+      const { error } = await supabase
+        .from("banned_users")
+        .delete()
+        .eq("roblox_user_id", robloxId);
+
+      if (error) {
+        await sendOwnerErrorDm("slash:/unban", error.message);
+        return interaction.editReply(`Failed to unban user: ${error.message}`);
+      }
+
+      return interaction.editReply(`Unbanned Roblox user \`${robloxId}\`.`);
     }
-
-    const formattedList =
-      licenseRows && licenseRows.length > 0
-        ? licenseRows
-            .map((row) => {
-              const dateLabel = row.created_at
-                ? ` (${new Date(row.created_at).toISOString().slice(0, 10)})`
-                : "";
-              return `• \`${row.product_id}\`${dateLabel}`;
-            })
-            .join("\n")
-        : "No active licenses found for this Roblox account.";
-
-    const embed = new EmbedBuilder()
-      .setTitle("Your Active Licenses")
-      .setDescription(formattedList)
-      .setColor(0x3b82f6)
-      .addFields({
-        name: "Roblox User ID",
-        value: `\`${linkRow.roblox_user_id}\``,
-        inline: true,
-      })
-      .setTimestamp()
-      .setFooter({ text: "Green Assets Licence System" });
-
-    return interaction.editReply({ embeds: [embed] });
-  }
-
-  if (interaction.commandName === "grant") {
-    await interaction.deferReply({ ephemeral: true });
-    const rawUser = interaction.options.getString("roblox_user", true);
-    const productId = interaction.options.getString("product_id", true).trim();
-    const robloxId = await resolveRobloxUserId(rawUser);
-
-    if (!robloxId) {
-      return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
+  } catch (err) {
+    await sendOwnerErrorDm(`interaction:${interaction.commandName}`, err);
+    if (interaction.deferred || interaction.replied) {
+      await interaction
+        .editReply("An unexpected error occurred while running that command.")
+        .catch(() => {});
     }
-
-    const receiptId = `admin_grant_${robloxId}_${productId}_${Date.now()}`;
-    const { error } = await supabase.from("licenses").insert({
-      roblox_user_id: robloxId,
-      product_id: productId,
-      receipt_id: receiptId,
-    });
-
-    if (error) {
-      return interaction.editReply(`Failed to grant license: ${error.message}`);
-    }
-
-    const resolvedMeta = await fetchProductMetadata(productId, null);
-    const oneTimeDownloadUrl = await createOneTimeDownloadLink(
-      robloxId,
-      productId,
-      resolvedMeta
-    );
-    const dmResult = await deliverProductDm(
-      robloxId,
-      rawUser,
-      null,
-      productId,
-      resolvedMeta,
-      oneTimeDownloadUrl
-    );
-
-    return interaction.editReply(
-      `Granted \`${productId}\` to \`${robloxId}\`. DM sent: **${dmResult.dmSent ? "Yes" : "No"}**${
-        oneTimeDownloadUrl ? `\nOne-time link: ${oneTimeDownloadUrl}` : ""
-      }`
-    );
-  }
-
-  if (interaction.commandName === "revoke") {
-    await interaction.deferReply({ ephemeral: true });
-    const rawUser = interaction.options.getString("roblox_user", true);
-    const productId = interaction.options.getString("product_id", true).trim();
-    const robloxId = await resolveRobloxUserId(rawUser);
-
-    if (!robloxId) {
-      return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
-    }
-
-    const { error } = await supabase
-      .from("licenses")
-      .delete()
-      .eq("roblox_user_id", robloxId)
-      .eq("product_id", productId);
-
-    if (error) {
-      return interaction.editReply(`Failed to revoke license: ${error.message}`);
-    }
-
-    return interaction.editReply(
-      `Revoked \`${productId}\` from \`${robloxId}\`. In-game sync will update within 20 seconds.`
-    );
-  }
-
-  if (interaction.commandName === "ban") {
-    await interaction.deferReply({ ephemeral: true });
-    const rawUser = interaction.options.getString("roblox_user", true);
-    const reason = interaction.options.getString("reason") || "Banned by administrator";
-    const allowWithLicense = interaction.options.getBoolean("allow_with_license") ?? true;
-    const robloxId = await resolveRobloxUserId(rawUser);
-
-    if (!robloxId) {
-      return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
-    }
-
-    const { error } = await supabase.from("banned_users").upsert(
-      {
-        roblox_user_id: robloxId,
-        roblox_username: rawUser,
-        reason,
-        allow_with_license: allowWithLicense,
-        banned_by_discord_id: interaction.user.id,
-      },
-      { onConflict: "roblox_user_id" }
-    );
-
-    if (error) {
-      return interaction.editReply(`Failed to ban user: ${error.message}`);
-    }
-
-    return interaction.editReply(
-      `Banned \`${robloxId}\` (allow with license: **${allowWithLicense ? "Yes" : "No"}**). Reason: *${reason}*.`
-    );
-  }
-
-  if (interaction.commandName === "unban") {
-    await interaction.deferReply({ ephemeral: true });
-    const rawUser = interaction.options.getString("roblox_user", true);
-    const robloxId = await resolveRobloxUserId(rawUser);
-
-    if (!robloxId) {
-      return interaction.editReply(`Could not resolve Roblox user \`${rawUser}\`.`);
-    }
-
-    const { error } = await supabase
-      .from("banned_users")
-      .delete()
-      .eq("roblox_user_id", robloxId);
-
-    if (error) {
-      return interaction.editReply(`Failed to unban user: ${error.message}`);
-    }
-
-    return interaction.editReply(`Unbanned Roblox user \`${robloxId}\`.`);
   }
 });
 
 client.once("ready", async () => {
-  console.log(`Logged in as ${client.user.tag}`);
+  discordReady = true;
+  console.log(`[Discord] Logged in as ${client.user.tag}`);
+  await flushPendingErrorAlerts();
+
   if (DISCORD_TOKEN && CLIENT_ID) {
-    const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);
-    await rest.put(Routes.applicationCommands(CLIENT_ID), {
-      body: slashCommands.map((c) => c.toJSON()),
-    });
+    try {
+      const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);
+      await rest.put(Routes.applicationCommands(CLIENT_ID), {
+        body: slashCommands.map((c) => c.toJSON()),
+      });
+      console.log("[Discord] Slash commands registered.");
+    } catch (err) {
+      await sendOwnerErrorDm("registerSlashCommands", err);
+    }
   }
 });
 
 app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
+  console.log(`[HTTP] Server listening on port ${PORT}`);
 });
 
 if (DISCORD_TOKEN) {
-  client.login(DISCORD_TOKEN);
+  client.login(DISCORD_TOKEN).catch((err) => {
+    console.error("[Discord] Failed to login:", err?.message || err);
+  });
+} else {
+  console.warn("[Discord] Skipping client.login because DISCORD_TOKEN is not set.");
 }
