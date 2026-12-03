@@ -251,7 +251,7 @@ function createLicenseEmbed({
   if (oneTimeDownloadUrl) {
     fields.push({
       name: "One-Time Download Link",
-      value: `[Download Now (Single Use)](${oneTimeDownloadUrl})\nExpires in ${DOWNLOAD_TTL_HOURS}h • Can only be used once.`,
+      value: `[Download Now (Single Use)](<${oneTimeDownloadUrl}>)\nExpires in ${DOWNLOAD_TTL_HOURS}h • Can only be used once.`,
       inline: false,
     });
   }
@@ -359,6 +359,19 @@ app.get("/health", (_req, res) => {
 });
 
 app.get("/download/:token", async (req, res) => {
+  const userAgent = String(req.headers["user-agent"] || "").toLowerCase();
+  if (
+    req.method === "HEAD" ||
+    userAgent.includes("discordbot") ||
+    userAgent.includes("slackbot") ||
+    userAgent.includes("twitterbot") ||
+    userAgent.includes("facebookexternalhit") ||
+    userAgent.includes("whatsapp") ||
+    userAgent.includes("telegrambot")
+  ) {
+    return res.status(200).send("Link preview ignored.");
+  }
+
   const token = String(req.params.token || "").trim();
   if (!/^[a-f0-9]{48}$/.test(token)) {
     return res.status(400).send("Invalid download link.");
@@ -387,13 +400,28 @@ app.get("/download/:token", async (req, res) => {
     return res.status(410).send("This one-time download link has expired.");
   }
 
+  const storedPath = String(row.download_url || "").trim();
+  let redirectTarget = storedPath;
+
+  if (!/^https?:\/\//i.test(storedPath)) {
+    const { data: signed, error: signErr } = await supabase.storage
+      .from(STORAGE_BUCKET)
+      .createSignedUrl(storedPath, 60, { download: true });
+
+    if (signErr || !signed?.signedUrl) {
+      await sendOwnerErrorDm("createSignedUrl", signErr?.message || `Failed to sign ${storedPath}`);
+      return res.status(500).send("Could not generate download link.");
+    }
+    redirectTarget = signed.signedUrl;
+  }
+
   const nowIso = new Date().toISOString();
   const { data: updated, error: updateErr } = await supabase
     .from("one_time_downloads")
     .update({ used_at: nowIso })
     .eq("token", token)
     .is("used_at", null)
-    .select("download_url")
+    .select("token")
     .maybeSingle();
 
   if (updateErr) {
@@ -401,25 +429,11 @@ app.get("/download/:token", async (req, res) => {
     return res.status(500).send("Could not process download link.");
   }
 
-  if (!updated?.download_url) {
+  if (!updated) {
     return res.status(410).send("This one-time download link has already been used.");
   }
 
-  const storedPath = String(updated.download_url).trim();
-  if (/^https?:\/\//i.test(storedPath)) {
-    return res.redirect(302, storedPath);
-  }
-
-  const { data: signed, error: signErr } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .createSignedUrl(storedPath, 60, { download: true });
-
-  if (signErr || !signed?.signedUrl) {
-    await sendOwnerErrorDm("createSignedUrl", signErr?.message || `Failed to sign ${storedPath}`);
-    return res.status(500).send("Could not generate download link.");
-  }
-
-  return res.redirect(302, signed.signedUrl);
+  return res.redirect(302, redirectTarget);
 });
 
 app.get("/link-status", requireAuth, async (req, res) => {
@@ -727,7 +741,7 @@ client.on("interactionCreate", async (interaction) => {
 
       return interaction.editReply(
         `Granted \`${productId}\` to \`${robloxId}\`. DM sent: **${dmResult.dmSent ? "Yes" : "No"}**${
-          oneTimeDownloadUrl ? `\nOne-time link: ${oneTimeDownloadUrl}` : ""
+          oneTimeDownloadUrl ? `\nOne-time link: <${oneTimeDownloadUrl}>` : ""
         }`
       );
     }
