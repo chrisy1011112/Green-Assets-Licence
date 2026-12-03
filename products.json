@@ -8,7 +8,7 @@
       "price_robux": 0,
       "discount_percent": 0,
       "image_id": "",
-      "available": true
+      "available": false
     },
     "marshalling-wands": {
       "name": "Marshalling Wands",
@@ -19,7 +19,7 @@
       "price_robux": 0,
       "discount_percent": 0,
       "image_id": "rbxassetid://1234567890",
-      "available": true
+      "available": false
     }
   },
   "promo_codes": {
