@@ -28,6 +28,20 @@
       "sort_order": 2,
       "available": true
     },
+    "Chat": {
+      "name": "Chat-tag",
+      "description": "show your rank with our easy to use chat tag",
+      "store": "Green Assets",
+      "tags": ["new"],
+      "price_robux": 40,
+      "discount_percent": 0,
+      "dev_product_id": 0,
+      "sale_dev_product_id": 0,
+      "image_id": "",
+      "storage_path": "",
+      "sort_order": 2,
+      "available": true
+    },
     "marshalling-wands": {
       "name": "Marshalling Wands",
       "description": "Interactive airport marshalling wands for ground operations.",
