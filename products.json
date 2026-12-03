@@ -7,7 +7,7 @@
       "dev_product_id": 0,
       "price_robux": 0,
       "discount_percent": 0,
-      "image_id": ""
+      "image_id": "",
       "available": true
     },
     "marshalling-wands": {
@@ -18,7 +18,7 @@
       "sale_dev_product_id": 9876543211,
       "price_robux": 250,
       "discount_percent": 20,
-      "image_id": "rbxassetid://1234567890"
+      "image_id": "rbxassetid://1234567890",
       "available": false
     }
   },
