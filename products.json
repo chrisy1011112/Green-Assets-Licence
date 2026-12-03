@@ -1,5 +1,19 @@
 {
   "products": {
+    "cadbury-fingers": {
+      "name": "Cadbury Fingers",
+      "description": "Cadbury Fingers asset file delivered via one-time download link.",
+      "store": "Green Assets",
+      "tags": ["new", "hot seller"],
+      "price_robux": 0,
+      "discount_percent": 0,
+      "dev_product_id": 0,
+      "sale_dev_product_id": 0,
+      "image_id": "",
+      "storage_path": "Cadbury Fingers (1).png",
+      "sort_order": 1,
+      "available": true
+    },
     "green-assets-licence": {
       "name": "Green Assets Licence",
       "description": "Free starter licence for Green-Assets-Licence.",
@@ -10,32 +24,21 @@
       "dev_product_id": 0,
       "sale_dev_product_id": 0,
       "image_id": "",
-      "sort_order": 1,
+      "storage_path": "",
+      "sort_order": 2,
       "available": true
     },
     "marshalling-wands": {
       "name": "Marshalling Wands",
       "description": "Interactive airport marshalling wands for ground operations.",
       "store": "Green Assets",
-      "tags": ["new", "hot seller"],
+      "tags": ["hot seller"],
       "price_robux": 150,
       "discount_percent": 0,
       "dev_product_id": 123456789,
       "sale_dev_product_id": 0,
       "image_id": "",
-      "sort_order": 2,
-      "available": true
-    },
-    "terminal-gate-pack": {
-      "name": "Terminal Gate Pack",
-      "description": "Modular boarding gates, jetbridge props, and signage.",
-      "store": "Green Assets",
-      "tags": ["hot seller"],
-      "price_robux": 350,
-      "discount_percent": 15,
-      "dev_product_id": 987654321,
-      "sale_dev_product_id": 987654322,
-      "image_id": "",
+      "storage_path": "",
       "sort_order": 3,
       "available": true
     }
