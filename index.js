@@ -127,22 +127,83 @@ client.on("error", (err) => {
   sendOwnerErrorDm("discordClientError", err);
 });
 
+async function getAdminGuildsForRobloxId(robloxUserId) {
+  const numId = Number(robloxUserId);
+  if (!numId || !discordReady || !client?.isReady()) {
+    return [];
+  }
+
+  const { data: linkRow, error } = await supabase
+    .from("linked_accounts")
+    .select("discord_user_id")
+    .eq("roblox_user_id", numId)
+    .maybeSingle();
+
+  if (error) {
+    await sendOwnerErrorDm("getAdminGuildsForRobloxId link lookup", error.message);
+    return [];
+  }
+
+  if (!linkRow?.discord_user_id) {
+    return [];
+  }
+
+  const discordUserId = String(linkRow.discord_user_id);
+  const adminGuilds = [];
+
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const member = await guild.members.fetch(discordUserId);
+      if (member && member.permissions.has(PermissionFlagsBits.Administrator)) {
+        adminGuilds.push({
+          id: guild.id,
+          name: guild.name,
+        });
+      }
+    } catch (_err) {
+      // User is not a member of this guild
+    }
+  }
+
+  return adminGuilds;
+}
+
 async function fetchProductMetadata(productId, productInfo) {
-  let catalogEntry = null;
+  let dbEntry = null;
   try {
-    const resp = await fetch(PRODUCTS_URL);
-    if (resp.ok) {
-      const json = await resp.json();
-      catalogEntry = json?.products?.[productId] || null;
-    } else {
-      await sendOwnerErrorDm("fetchProductMetadata", `HTTP ${resp.status} from ${PRODUCTS_URL}`);
+    const { data, error } = await supabase
+      .from("products")
+      .select("product_id, name, price_robux, storage_path, description, guild_id")
+      .eq("product_id", String(productId))
+      .maybeSingle();
+
+    if (error) {
+      await sendOwnerErrorDm("fetchProductMetadata:db", error.message);
+    } else if (data) {
+      dbEntry = data;
     }
   } catch (err) {
-    await sendOwnerErrorDm("fetchProductMetadata", err);
+    await sendOwnerErrorDm("fetchProductMetadata:db", err);
+  }
+
+  let catalogEntry = null;
+  if (!dbEntry) {
+    try {
+      const resp = await fetch(PRODUCTS_URL);
+      if (resp.ok) {
+        const json = await resp.json();
+        catalogEntry = json?.products?.[productId] || null;
+      } else {
+        await sendOwnerErrorDm("fetchProductMetadata", `HTTP ${resp.status} from ${PRODUCTS_URL}`);
+      }
+    } catch (err) {
+      await sendOwnerErrorDm("fetchProductMetadata", err);
+    }
   }
 
   const merged = {
     ...(catalogEntry || {}),
+    ...(dbEntry || {}),
     ...(productInfo || {}),
   };
 
@@ -155,6 +216,8 @@ async function fetchProductMetadata(productId, productInfo) {
     price_robux: typeof merged.price_robux === "number" ? merged.price_robux : undefined,
     file_path: storagePath || merged.file_path || "",
     storage_path: storagePath,
+    description: merged.description || "",
+    guild_id: merged.guild_id || null,
   };
 }
 
@@ -356,6 +419,130 @@ app.get("/health", (_req, res) => {
     discordReady,
     bucket: STORAGE_BUCKET,
   });
+});
+
+app.get("/admin-status", requireAuth, async (req, res) => {
+  const robloxUserId = Number(req.query.roblox_user_id);
+  if (!robloxUserId) {
+    return res.json({ isAdmin: false, adminGuilds: [], reason: "missing_roblox_id" });
+  }
+
+  if (!discordReady || !client?.isReady()) {
+    return res.json({ isAdmin: false, adminGuilds: [], reason: "discord_not_ready" });
+  }
+
+  const adminGuilds = await getAdminGuildsForRobloxId(robloxUserId);
+  return res.json({
+    isAdmin: adminGuilds.length > 0,
+    adminGuilds,
+  });
+});
+
+app.get("/catalog", requireAuth, async (_req, res) => {
+  const combined = {};
+
+  try {
+    const resp = await fetch(PRODUCTS_URL);
+    if (resp.ok) {
+      const json = await resp.json();
+      if (json?.products && typeof json.products === "object") {
+        Object.assign(combined, json.products);
+      }
+    }
+  } catch (err) {
+    await sendOwnerErrorDm("GET /catalog:github", err);
+  }
+
+  const { data: dbRows, error } = await supabase
+    .from("products")
+    .select("product_id, name, price_robux, storage_path, description, guild_id");
+
+  if (error) {
+    await sendOwnerErrorDm("GET /catalog:db", error.message);
+    return res.status(500).json({ ok: false, detail: error.message });
+  }
+
+  for (const row of dbRows || []) {
+    combined[row.product_id] = {
+      ...(combined[row.product_id] || {}),
+      name: row.name,
+      price_robux: row.price_robux,
+      storage_path: row.storage_path,
+      description: row.description || "",
+      guild_id: row.guild_id || null,
+    };
+  }
+
+  return res.json({ ok: true, products: combined });
+});
+
+app.post("/products/upsert", requireAuth, async (req, res) => {
+  const {
+    product_id,
+    name,
+    price_robux,
+    storage_path,
+    description,
+    guild_id,
+    staff_roblox_id,
+  } = req.body || {};
+
+  const cleanId = String(product_id || "").trim();
+  if (!cleanId) {
+    return res.status(400).json({ ok: false, detail: "product_id is required" });
+  }
+
+  const staffId = Number(staff_roblox_id);
+  const adminGuilds = staffId ? await getAdminGuildsForRobloxId(staffId) : [];
+  if (staffId && adminGuilds.length === 0) {
+    return res.status(403).json({
+      ok: false,
+      detail: "User does not have Administrator permission in any bot server.",
+    });
+  }
+
+  const existing = await fetchProductMetadata(cleanId, null);
+  const targetGuildId =
+    typeof guild_id === "string" && guild_id.trim()
+      ? guild_id.trim()
+      : existing.guild_id || adminGuilds[0]?.id || null;
+
+  if (targetGuildId && adminGuilds.length > 0) {
+    const allowedForGuild = adminGuilds.some((g) => String(g.id) === String(targetGuildId));
+    if (!allowedForGuild) {
+      return res.status(403).json({
+        ok: false,
+        detail: `User is not a Discord Admin for store server ${targetGuildId}.`,
+      });
+    }
+  }
+
+  const payload = {
+    product_id: cleanId,
+    name: typeof name === "string" && name.trim() ? name.trim() : existing.name || cleanId,
+    price_robux:
+      typeof price_robux === "number" && Number.isFinite(price_robux)
+        ? Math.max(0, Math.floor(price_robux))
+        : existing.price_robux ?? 0,
+    storage_path:
+      typeof storage_path === "string" && storage_path.trim()
+        ? storage_path.trim()
+        : existing.storage_path || "",
+    description:
+      typeof description === "string" ? description.trim() : existing.description || "",
+    guild_id: targetGuildId,
+    updated_by_roblox_id: staffId || null,
+    updated_at: new Date().toISOString(),
+  };
+
+  const { error } = await supabase.from("products").upsert(payload, { onConflict: "product_id" });
+
+  if (error) {
+    await sendOwnerErrorDm("POST /products/upsert", error.message);
+    return res.status(500).json({ ok: false, detail: error.message });
+  }
+
+  return res.json({ ok: true, product: payload });
 });
 
 app.get("/download/:token", async (req, res) => {
