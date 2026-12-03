@@ -127,28 +127,48 @@ client.on("error", (err) => {
   sendOwnerErrorDm("discordClientError", err);
 });
 
+async function resolveDiscordUserIdForRoblox(robloxUserId) {
+  const numId = Number(robloxUserId);
+  if (!numId) return null;
+
+  const { data: lookupRow, error: lookupErr } = await supabase
+    .from("discord_user_lookup")
+    .select("discord_user_id")
+    .eq("roblox_user_id", numId)
+    .not("discord_user_id", "is", null)
+    .maybeSingle();
+
+  if (lookupErr) {
+    await sendOwnerErrorDm("resolveDiscordUserIdForRoblox:lookup", lookupErr.message);
+  } else if (lookupRow?.discord_user_id) {
+    return String(lookupRow.discord_user_id);
+  }
+
+  const { data: linkRow, error: linkErr } = await supabase
+    .from("linked_accounts")
+    .select("discord_user_id")
+    .eq("roblox_user_id", numId)
+    .maybeSingle();
+
+  if (linkErr) {
+    await sendOwnerErrorDm("resolveDiscordUserIdForRoblox:linked", linkErr.message);
+    return null;
+  }
+
+  return linkRow?.discord_user_id ? String(linkRow.discord_user_id) : null;
+}
+
 async function getAdminGuildsForRobloxId(robloxUserId) {
   const numId = Number(robloxUserId);
   if (!numId || !discordReady || !client?.isReady()) {
     return [];
   }
 
-  const { data: linkRow, error } = await supabase
-    .from("linked_accounts")
-    .select("discord_user_id")
-    .eq("roblox_user_id", numId)
-    .maybeSingle();
-
-  if (error) {
-    await sendOwnerErrorDm("getAdminGuildsForRobloxId link lookup", error.message);
+  const discordUserId = await resolveDiscordUserIdForRoblox(numId);
+  if (!discordUserId) {
     return [];
   }
 
-  if (!linkRow?.discord_user_id) {
-    return [];
-  }
-
-  const discordUserId = String(linkRow.discord_user_id);
   const adminGuilds = [];
 
   for (const guild of client.guilds.cache.values()) {
@@ -367,18 +387,13 @@ async function deliverProductDm(
     return { dmSent: false, reason: "discord_not_ready" };
   }
 
-  const { data: linkRow } = await supabase
-    .from("linked_accounts")
-    .select("discord_user_id")
-    .eq("roblox_user_id", Number(recipientRobloxId))
-    .maybeSingle();
-
-  if (!linkRow?.discord_user_id) {
+  const discordUserId = await resolveDiscordUserIdForRoblox(Number(recipientRobloxId));
+  if (!discordUserId) {
     return { dmSent: false, reason: "not_linked" };
   }
 
   try {
-    const user = await client.users.fetch(String(linkRow.discord_user_id));
+    const user = await client.users.fetch(discordUserId);
     const isGift = buyerRobloxId && String(buyerRobloxId) !== String(recipientRobloxId);
     const embed = createLicenseEmbed({
       title: isGift ? "Gift License Delivered" : "License Delivered",
@@ -627,18 +642,8 @@ app.get("/link-status", requireAuth, async (req, res) => {
   const robloxUserId = Number(req.query.roblox_user_id);
   if (!robloxUserId) return res.json({ linked: false });
 
-  const { data, error } = await supabase
-    .from("linked_accounts")
-    .select("discord_user_id")
-    .eq("roblox_user_id", robloxUserId)
-    .maybeSingle();
-
-  if (error) {
-    await sendOwnerErrorDm("GET /link-status", error.message);
-    return res.status(500).json({ ok: false, detail: error.message });
-  }
-
-  return res.json({ linked: Boolean(data?.discord_user_id) });
+  const discordUserId = await resolveDiscordUserIdForRoblox(robloxUserId);
+  return res.json({ linked: Boolean(discordUserId) });
 });
 
 app.get("/owned", requireAuth, async (req, res) => {
@@ -787,6 +792,16 @@ const slashCommands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addStringOption((opt) =>
       opt.setName("roblox_user").setDescription("Roblox Username or User ID").setRequired(true)
+    ),
+  new SlashCommandBuilder()
+    .setName("lookup-add")
+    .setDescription("Add a Discord user to the Roblox lookup table")
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addUserOption((opt) =>
+      opt.setName("user").setDescription("Discord user to add").setRequired(true)
+    )
+    .addStringOption((opt) =>
+      opt.setName("notes").setDescription("Optional note (e.g. Staff, Owner)").setRequired(false)
     ),
 ];
 
@@ -1011,6 +1026,57 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       return interaction.editReply(`Unbanned Roblox user \`${robloxId}\`.`);
+    }
+
+    if (interaction.commandName === "lookup-add") {
+      await interaction.deferReply({ ephemeral: true });
+      const targetUser = interaction.options.getUser("user", true);
+      const notes = interaction.options.getString("notes") || "";
+
+      const { data: upsertedRow, error } = await supabase
+        .from("discord_user_lookup")
+        .upsert(
+          {
+            discord_user_id: targetUser.id,
+            notes,
+          },
+          { onConflict: "discord_user_id" }
+        )
+        .select("discord_user_id, roblox_user_id, roblox_username, lookup_status, notes")
+        .single();
+
+      if (error) {
+        await sendOwnerErrorDm("slash:/lookup-add", error.message);
+        return interaction.editReply(`Failed to add user to lookup table: ${error.message}`);
+      }
+
+      const isLinked = upsertedRow?.lookup_status === "linked" && upsertedRow?.roblox_user_id;
+      const embed = new EmbedBuilder()
+        .setTitle("Discord User Lookup Updated")
+        .setColor(isLinked ? 0x22c55e : 0xf59e0b)
+        .addFields(
+          { name: "Discord User", value: `<@${targetUser.id}> (\`${targetUser.id}\`)`, inline: true },
+          {
+            name: "Status",
+            value: isLinked ? "Linked" : `Unlinked (\`${upsertedRow?.lookup_status || "unlinked"}\`)`,
+            inline: true,
+          },
+          {
+            name: "Roblox Account",
+            value: isLinked
+              ? `${upsertedRow.roblox_username || "Unknown"} (\`${upsertedRow.roblox_user_id}\`)`
+              : "Not linked yet (user must run `/link`)",
+            inline: false,
+          }
+        )
+        .setTimestamp()
+        .setFooter({ text: "Green Assets Licence System" });
+
+      if (notes) {
+        embed.addFields({ name: "Notes", value: notes, inline: false });
+      }
+
+      return interaction.editReply({ embeds: [embed] });
     }
   } catch (err) {
     await sendOwnerErrorDm(`interaction:${interaction.commandName}`, err);
