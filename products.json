@@ -15,11 +15,11 @@
       "description": "Interactive marshalling wands tool for Roblox.",
       "file_path": "files/marshalling-wands.rbxm",
       "dev_product_id": 9876543210,
-      "sale_dev_product_id": 9876543211,
-      "price_robux": 250,
-      "discount_percent": 20,
+      "sale_dev_product_id": 0,
+      "price_robux": 0,
+      "discount_percent": 0,
       "image_id": "rbxassetid://1234567890",
-      "available": false
+      "available": true
     }
   },
   "promo_codes": {
