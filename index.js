@@ -8,9 +8,6 @@ const {
   SlashCommandBuilder,
   PermissionFlagsBits,
   EmbedBuilder,
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
 } = require("discord.js");
 
 const PORT = process.env.PORT || 3000;
@@ -19,8 +16,6 @@ const CLIENT_ID = process.env.CLIENT_ID;
 const API_SECRET = process.env.API_SECRET;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
-const ASSET_HUB_URL = process.env.ASSET_HUB_URL || "https://example.com/asset-hub";
-const SUPPORT_SERVER_URL = process.env.SUPPORT_SERVER_URL || "https://discord.gg/your-support-invite";
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 const app = express();
@@ -29,36 +24,6 @@ app.use(express.json());
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
 });
-
-function isValidHttpUrl(url) {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
-function createLinksRow() {
-  const row = new ActionRowBuilder();
-  if (isValidHttpUrl(ASSET_HUB_URL)) {
-    row.addComponents(
-      new ButtonBuilder()
-        .setLabel("Asset Hub")
-        .setStyle(ButtonStyle.Link)
-        .setURL(ASSET_HUB_URL)
-    );
-  }
-  if (isValidHttpUrl(SUPPORT_SERVER_URL)) {
-    row.addComponents(
-      new ButtonBuilder()
-        .setLabel("Support Server")
-        .setStyle(ButtonStyle.Link)
-        .setURL(SUPPORT_SERVER_URL)
-    );
-  }
-  return row.components.length > 0 ? row : null;
-}
 
 function createLicenseEmbed({
   title,
@@ -124,21 +89,6 @@ function createLicenseEmbed({
     });
   }
 
-  const linkParts = [];
-  if (isValidHttpUrl(ASSET_HUB_URL)) {
-    linkParts.push(`[Asset Hub](${ASSET_HUB_URL})`);
-  }
-  if (isValidHttpUrl(SUPPORT_SERVER_URL)) {
-    linkParts.push(`[Support Server](${SUPPORT_SERVER_URL})`);
-  }
-  if (linkParts.length > 0) {
-    fields.push({
-      name: "Resources",
-      value: linkParts.join(" • "),
-      inline: false,
-    });
-  }
-
   if (fields.length > 0) {
     embed.addFields(fields);
   }
@@ -198,10 +148,8 @@ async function deliverProductDm(recipientRobloxId, recipientUsername, buyerRoblo
       filePath: productInfo?.file_path,
       priceRobux: productInfo?.price_robux,
     });
-    const linksRow = createLinksRow();
     await user.send({
       embeds: [embed],
-      components: linksRow ? [linksRow] : [],
     });
     return { dmSent: true };
   } catch (err) {
@@ -303,6 +251,15 @@ app.post("/purchase", requireAuth, async (req, res) => {
 
 const slashCommands = [
   new SlashCommandBuilder()
+    .setName("link")
+    .setDescription("Link your Discord account to your Roblox account")
+    .addStringOption((opt) =>
+      opt.setName("roblox_user").setDescription("Your Roblox Username or User ID").setRequired(true)
+    ),
+  new SlashCommandBuilder()
+    .setName("licenses")
+    .setDescription("View all product licenses linked to your Roblox account"),
+  new SlashCommandBuilder()
     .setName("grant")
     .setDescription("Grant a product license to a Roblox user")
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
@@ -349,6 +306,96 @@ const slashCommands = [
 
 client.on("interactionCreate", async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
+
+  if (interaction.commandName === "link") {
+    await interaction.deferReply({ ephemeral: true });
+    const rawUser = interaction.options.getString("roblox_user", true).trim();
+    const robloxId = await resolveRobloxUserId(rawUser);
+
+    if (!robloxId) {
+      return interaction.editReply(`Could not find a Roblox account matching \`${rawUser}\`.`);
+    }
+
+    const { error } = await supabase.from("linked_accounts").upsert(
+      {
+        discord_user_id: interaction.user.id,
+        roblox_user_id: robloxId,
+        roblox_username: rawUser,
+      },
+      { onConflict: "discord_user_id" }
+    );
+
+    if (error) {
+      return interaction.editReply(`Failed to link account: ${error.message}`);
+    }
+
+    const embed = new EmbedBuilder()
+      .setTitle("Account Linked")
+      .setDescription("Your Discord account is now linked to your Roblox account.")
+      .setColor(0x22c55e)
+      .addFields(
+        { name: "Roblox User ID", value: `\`${robloxId}\``, inline: true },
+        { name: "Input", value: `\`${rawUser}\``, inline: true }
+      )
+      .setTimestamp()
+      .setFooter({ text: "Green Assets Licence System" });
+
+    return interaction.editReply({ embeds: [embed] });
+  }
+
+  if (interaction.commandName === "licenses") {
+    await interaction.deferReply({ ephemeral: true });
+
+    const { data: linkRow, error: linkErr } = await supabase
+      .from("linked_accounts")
+      .select("roblox_user_id, roblox_username")
+      .eq("discord_user_id", interaction.user.id)
+      .maybeSingle();
+
+    if (linkErr) {
+      return interaction.editReply(`Failed to check linked account: ${linkErr.message}`);
+    }
+
+    if (!linkRow?.roblox_user_id) {
+      return interaction.editReply("You haven't linked a Roblox account yet. Run `/link <roblox_user>` first.");
+    }
+
+    const { data: licenseRows, error: licErr } = await supabase
+      .from("licenses")
+      .select("product_id, created_at")
+      .eq("roblox_user_id", Number(linkRow.roblox_user_id))
+      .order("created_at", { ascending: false });
+
+    if (licErr) {
+      return interaction.editReply(`Failed to fetch licenses: ${licErr.message}`);
+    }
+
+    const formattedList =
+      licenseRows && licenseRows.length > 0
+        ? licenseRows
+            .map((row) => {
+              const dateLabel = row.created_at
+                ? ` (${new Date(row.created_at).toISOString().slice(0, 10)})`
+                : "";
+              return `• \`${row.product_id}\`${dateLabel}`;
+            })
+            .join("\n")
+        : "No active licenses found for this Roblox account.";
+
+    const embed = new EmbedBuilder()
+      .setTitle("Your Active Licenses")
+      .setDescription(formattedList)
+      .setColor(0x3b82f6)
+      .addFields({
+        name: "Roblox User ID",
+        value: `\`${linkRow.roblox_user_id}\``,
+        inline: true,
+      })
+      .setTimestamp()
+      .setFooter({ text: "Green Assets Licence System" });
+
+    return interaction.editReply({ embeds: [embed] });
+  }
 
   if (interaction.commandName === "grant") {
     await interaction.deferReply({ ephemeral: true });
