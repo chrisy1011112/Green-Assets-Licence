@@ -3,6 +3,8 @@
     "green-assets-licence": {
       "name": "Green Assets Licence",
       "description": "Free starter licence for Green-Assets-Licence.",
+      "store": "Aero Props",
+      "tags": ["new", "hot seller"],
       "file_path": "files/green-assets-licence.rbxm",
       "dev_product_id": 0,
       "price_robux": 0,
@@ -10,16 +12,18 @@
       "image_id": "",
       "available": false
     },
-    "marshalling-wands": {
+    "marshalling-wands":
       "name": "Marshalling Wands",
-      "description": "Interactive marshalling wands tool for Roblox.",
-      "file_path": "files/marshalling-wands.rbxm",
-      "dev_product_id": 9876543210,
-      "sale_dev_product_id": 0,
-      "price_robux": 0,
+      "description": "Interactive airport marshalling wands.",
+      "store": "Aero Props",
+      "tags": ["new", "hot seller"],
+      "file_path": "files/green-assets-licence.rbxm",
+      "price_robux": 150,
       "discount_percent": 0,
-      "image_id": "rbxassetid://1234567890",
-      "available": false
+      "dev_product_id": 123456789,
+      "sale_dev_product_id": 0,
+      "image_id": "",
+      "available": true
     }
   },
   "promo_codes": {
