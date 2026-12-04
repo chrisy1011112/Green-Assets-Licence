@@ -225,35 +225,16 @@ function requireDashboardSession(req, res, next) {
 async function fetchSupabaseDashboardState() {
   const { data: prodRows, error: prodErr } = await supabase
     .from("products")
-    .select("product_id, store_id, name, category, active, description, updated_at")
+    .select("product_id, store_id, name, category, active")
     .order("name", { ascending: true });
-
-  if (prodErr) {
-    const { data: fallbackRows, error: fbErr } = await supabase
-      .from("products")
-      .select("product_id, store_id, name, description, updated_at")
-      .order("name", { ascending: true });
-    if (fbErr) throw fbErr;
-
-    const { data: licRows, error: licErr } = await supabase
-      .from("licenses")
-      .select("product_id, roblox_user_id");
-    if (licErr) throw licErr;
-
-    return buildDashboardProducts(fallbackRows || [], licRows || [], false);
-  }
 
   const { data: licRows, error: licErr } = await supabase
     .from("licenses")
     .select("product_id, roblox_user_id");
   if (licErr) throw licErr;
 
-  return buildDashboardProducts(prodRows || [], licRows || [], true);
-}
-
-function buildDashboardProducts(prodRows, licRows, hasExtendedCols) {
   const ownersByProduct = new Map();
-  for (const row of licRows) {
+  for (const row of licRows || []) {
     const pid = String(row.product_id || "").trim();
     const uid = String(row.roblox_user_id ?? "").trim();
     if (!pid || !uid) continue;
@@ -261,19 +242,25 @@ function buildDashboardProducts(prodRows, licRows, hasExtendedCols) {
     ownersByProduct.get(pid).add(uid);
   }
 
-  const products = prodRows.map((row) => {
-    const id = String(row.product_id || "").trim();
-    const name = String(row.name || id).trim();
-    const category =
-      hasExtendedCols && row.category
-        ? String(row.category)
-        : name === "Chat-tag"
-        ? "System"
-        : "Retail Prop";
-    const active = hasExtendedCols && typeof row.active === "boolean" ? row.active : true;
-    const owners = Array.from(ownersByProduct.get(id) || []);
-    return { id, name, category, active, owners };
-  });
+  const baseList =
+    !prodErr && Array.isArray(prodRows) && prodRows.length > 0
+      ? prodRows.map((row) => {
+          const id = String(row.product_id || "").trim();
+          const name = String(row.name || id).trim();
+          const category = row.category
+            ? String(row.category)
+            : name === "Chat-tag"
+            ? "System"
+            : "Retail Prop";
+          const active = typeof row.active === "boolean" ? row.active : true;
+          return { id, name, category, active };
+        })
+      : DEFAULT_PRODUCTS;
+
+  const products = baseList.map((item) => ({
+    ...item,
+    owners: Array.from(ownersByProduct.get(item.id) || []),
+  }));
 
   return {
     storeId: DEFAULT_STORE_ID,
@@ -281,40 +268,13 @@ function buildDashboardProducts(prodRows, licRows, hasExtendedCols) {
   };
 }
 
-async function upsertSupabaseProduct({ id, name, category, active }) {
-  const fullPayload = {
-    product_id: id,
-    store_id: DEFAULT_STORE_ID,
-    name,
-    category,
-    active: active !== false,
-    updated_at: new Date().toISOString(),
-  };
-
-  const { error } = await supabase
-    .from("products")
-    .upsert(fullPayload, { onConflict: "product_id" });
-
-  if (!error) return;
-
-  const minimalPayload = {
-    product_id: id,
-    name,
-    updated_at: new Date().toISOString(),
-  };
-  const { error: fbErr } = await supabase
-    .from("products")
-    .upsert(minimalPayload, { onConflict: "product_id" });
-  if (fbErr) throw fbErr;
-}
-
-// ---------- Dashboard HTML ----------
+// ---------- Dashboard HTML (No Product Editing) ----------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Green Assets — Product & License Dashboard</title>
+  <title>Green Assets — License Dashboard</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -360,7 +320,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     button, a.btn { cursor: pointer; font-weight: 600; display: inline-block; }
     .btn-primary { background: var(--accent); color: #06210f; border-color: var(--accent); }
-    .btn-danger { background: var(--danger-dim); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
     .btn-ghost { background: transparent; }
     main {
       max-width: 1200px; margin: 24px auto; padding: 0 20px 48px;
@@ -374,7 +333,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
     .stat-label { font-size: 12px; color: var(--muted); }
     .stat-value { font-size: 24px; font-weight: 700; margin-top: 6px; }
-    .grid-2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 18px; }
+    .grid-2 { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; }
     @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -391,8 +350,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <div class="brand">
       <div class="dot" id="healthDot"></div>
       <div>
-        <h1>Green Assets Dashboard</h1>
-        <p>Store: <strong id="storeLabel">st_green_assets_hub</strong> • Backend: <strong>Supabase</strong></p>
+        <h1>Green Assets License Dashboard</h1>
+        <p>Store: <strong id="storeLabel">st_green_assets_hub</strong> • Read-Only Catalog</p>
       </div>
     </div>
     <div class="api-bar">
@@ -400,7 +359,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <button class="btn-ghost" onclick="loadDashboardState()">Sync Supabase</button>
       <button class="btn-ghost" onclick="pingApi()">Check API</button>
       <button class="btn-ghost" onclick="exportJson()">Export JSON</button>
-      <button class="btn-danger" onclick="resetDefaults()">Seed Defaults</button>
     </div>
   </header>
 
@@ -439,8 +397,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <th>Product</th>
               <th>Category</th>
               <th>Status</th>
-              <th>Owners</th>
-              <th>Actions</th>
+              <th>Licensed Owners (Click to Revoke)</th>
             </tr>
           </thead>
           <tbody id="productTableBody"></tbody>
@@ -448,27 +405,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2 style="margin: 0 0 12px; font-size: 15px;">Add / Update Product</h2>
-        <form class="form-stack" onsubmit="saveProduct(event)">
-          <input id="prodName" type="text" placeholder="Product Name (e.g. Chat-tag)" required />
-          <input id="prodId" type="text" placeholder="Product ID (e.g. Chat-tag)" required />
-          <select id="prodCategory">
-            <option value="System">System</option>
-            <option value="Retail Prop">Retail Prop</option>
-            <option value="Airport Prop">Airport Prop</option>
-          </select>
-          <button class="btn-primary" type="submit">Save Product</button>
-        </form>
-
-        <hr style="border: 0; border-top: 1px solid var(--border); margin: 18px 0;" />
-
-        <h2 style="margin: 0 0 12px; font-size: 15px;">Grant / Revoke Roblox User License</h2>
+        <h2 style="margin: 0 0 12px; font-size: 15px;">Grant Roblox User License</h2>
         <form class="form-stack" onsubmit="grantLicense(event)">
           <select id="licenseProductSelect"></select>
           <input id="licenseUserId" type="number" placeholder="Roblox User ID (e.g. 12345678)" required />
           <button class="btn-primary" type="submit">Grant License</button>
         </form>
-
         <div class="status-msg" id="statusMsg"></div>
       </div>
     </section>
@@ -498,7 +440,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         actionsEl.innerHTML = '<button class="btn-ghost" onclick="logoutDiscord()">Logout</button>';
       } else {
         titleEl.textContent = "Discord session required";
-        subEl.textContent = "Sign in with Discord to load and modify /api/dashboard/* data.";
+        subEl.textContent = "Sign in with Discord to load and manage licenses.";
         actionsEl.innerHTML = '<a class="btn btn-primary" href="' + getBaseUrl() + '/auth/discord">Login with Discord</a>';
       }
     }
@@ -563,50 +505,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         setStatus("Loaded products and licenses from Supabase.");
       } catch (err) {
         setStatus("Dashboard sync error: " + err.message);
-      }
-    }
-
-    async function saveProduct(e) {
-      e.preventDefault();
-      const name = document.getElementById("prodName").value.trim();
-      const id = document.getElementById("prodId").value.trim() || name;
-      const category = document.getElementById("prodCategory").value;
-      if (!name) return;
-
-      try {
-        await apiJson("/api/dashboard/products", {
-          method: "POST",
-          body: JSON.stringify({ id, name, category, active: true }),
-        });
-        e.target.reset();
-        await loadDashboardState();
-        setStatus('Saved "' + name + '" to Supabase.');
-      } catch (err) {
-        setStatus("Failed to save product: " + err.message);
-      }
-    }
-
-    async function toggleProduct(id) {
-      try {
-        await apiJson("/api/dashboard/products/" + encodeURIComponent(id) + "/toggle", {
-          method: "POST",
-        });
-        await loadDashboardState();
-        setStatus("Updated product status in Supabase.");
-      } catch (err) {
-        setStatus("Failed to toggle product: " + err.message);
-      }
-    }
-
-    async function deleteProduct(id) {
-      try {
-        await apiJson("/api/dashboard/products/" + encodeURIComponent(id), {
-          method: "DELETE",
-        });
-        await loadDashboardState();
-        setStatus("Deleted product from Supabase.");
-      } catch (err) {
-        setStatus("Failed to delete product: " + err.message);
       }
     }
 
@@ -679,11 +577,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           '<td><strong>' + p.name + '</strong><div style="font-size:11px;color:var(--muted);">' + p.id + '</div></td>' +
           '<td>' + p.category + '</td>' +
           '<td><span class="badge ' + (p.active ? "badge-ok" : "badge-off") + '">' + (p.active ? "Active" : "Disabled") + '</span></td>' +
-          '<td>' + ownerChips + '</td>' +
-          '<td><div class="row-actions">' +
-            '<button class="btn-ghost" onclick="toggleProduct(\'' + p.id + '\')">' + (p.active ? "Disable" : "Enable") + '</button>' +
-            '<button class="btn-danger" onclick="deleteProduct(\'' + p.id + '\')">Delete</button>' +
-          '</div></td></tr>';
+          '<td>' + ownerChips + '</td></tr>';
       }).join("");
     }
 
@@ -725,16 +619,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       a.click();
       URL.revokeObjectURL(url);
       setStatus("Exported green-assets-products.json.");
-    }
-
-    async function resetDefaults() {
-      try {
-        await apiJson("/api/dashboard/seed-defaults", { method: "POST" });
-        await loadDashboardState();
-        setStatus("Seeded default products into Supabase.");
-      } catch (err) {
-        setStatus("Failed to seed defaults: " + err.message);
-      }
     }
 
     renderAll();
@@ -877,89 +761,6 @@ app.get("/api/dashboard/state", requireDashboardSession, async (_req, res) => {
   } catch (err) {
     await sendOwnerErrorDm("dashboard:getState", err);
     return res.status(500).json({ ok: false, detail: "Failed to load dashboard state from Supabase." });
-  }
-});
-
-app.post("/api/dashboard/seed-defaults", requireDashboardSession, async (_req, res) => {
-  try {
-    for (const item of DEFAULT_PRODUCTS) {
-      await upsertSupabaseProduct(item);
-    }
-    return res.json({ ok: true, count: DEFAULT_PRODUCTS.length });
-  } catch (err) {
-    await sendOwnerErrorDm("dashboard:seedDefaults", err);
-    return res.status(500).json({ ok: false, detail: "Failed to seed default products." });
-  }
-});
-
-app.post("/api/dashboard/products", requireDashboardSession, async (req, res) => {
-  const name = String(req.body?.name || "").trim();
-  const id = String(req.body?.id || name).trim();
-  const category = String(req.body?.category || "System").trim();
-  const active = req.body?.active !== false;
-
-  if (!name || !id) {
-    return res.status(400).json({ ok: false, detail: "Product name and ID are required." });
-  }
-
-  try {
-    await upsertSupabaseProduct({ id, name, category, active });
-    return res.json({ ok: true, product: { id, name, category, active } });
-  } catch (err) {
-    await sendOwnerErrorDm("dashboard:saveProduct", err);
-    return res.status(500).json({ ok: false, detail: "Failed to save product in Supabase." });
-  }
-});
-
-app.post("/api/dashboard/products/:id/toggle", requireDashboardSession, async (req, res) => {
-  const id = String(req.params.id || "").trim();
-  if (!id) {
-    return res.status(400).json({ ok: false, detail: "Product ID is required." });
-  }
-
-  try {
-    const { data: row, error } = await supabase
-      .from("products")
-      .select("product_id, name, category, active")
-      .eq("product_id", id)
-      .maybeSingle();
-
-    if (error) throw error;
-    if (!row) {
-      return res.status(404).json({ ok: false, detail: "Product not found." });
-    }
-
-    const nextActive = !(row.active !== false);
-    const { error: updErr } = await supabase
-      .from("products")
-      .update({ active: nextActive, updated_at: new Date().toISOString() })
-      .eq("product_id", id);
-
-    if (updErr) throw updErr;
-    return res.json({ ok: true, id, active: nextActive });
-  } catch (err) {
-    await sendOwnerErrorDm("dashboard:toggleProduct", err);
-    return res.status(500).json({ ok: false, detail: "Failed to toggle product status." });
-  }
-});
-
-app.delete("/api/dashboard/products/:id", requireDashboardSession, async (req, res) => {
-  const id = String(req.params.id || "").trim();
-  if (!id) {
-    return res.status(400).json({ ok: false, detail: "Product ID is required." });
-  }
-
-  try {
-    const { error } = await supabase
-      .from("products")
-      .delete()
-      .eq("product_id", id);
-
-    if (error) throw error;
-    return res.json({ ok: true, id });
-  } catch (err) {
-    await sendOwnerErrorDm("dashboard:deleteProduct", err);
-    return res.status(500).json({ ok: false, detail: "Failed to delete product from Supabase." });
   }
 });
 
