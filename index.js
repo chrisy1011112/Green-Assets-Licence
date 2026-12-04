@@ -20,6 +20,8 @@ const BASE_URL = String(process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}
 const DISCORD_TOKEN = String(process.env.DISCORD_TOKEN || "").trim();
 const CLIENT_ID = String(process.env.CLIENT_ID || "").trim();
 const DISCORD_CLIENT_SECRET = String(process.env.DISCORD_CLIENT_SECRET || "").trim();
+const ROBLOX_CLIENT_ID = String(process.env.ROBLOX_CLIENT_ID || "").trim();
+const ROBLOX_CLIENT_SECRET = String(process.env.ROBLOX_CLIENT_SECRET || "").trim();
 const OWNER_DISCORD_ID = String(
   process.env.OWNER_DISCORD_ID || process.env.ADMIN_DISCORD_ID || ""
 ).trim();
@@ -64,14 +66,20 @@ function resolveCommandBuilders() {
   if (typeof cogsModule.getAllCommandBuilders === "function") {
     const res = cogsModule.getAllCommandBuilders();
     if (Array.isArray(res)) return res;
-    if (res instanceof Map) return Array.from(res.values()).map((c) => c?.data?.toJSON?.() ?? c?.data).filter(Boolean);
+    if (res instanceof Map) {
+      return Array.from(res.values())
+        .map((c) => c?.data?.toJSON?.() ?? c?.data)
+        .filter(Boolean);
+    }
   }
   const fallback = cogsModule.commands || cogsModule.cogs;
   if (Array.isArray(fallback)) {
     return fallback.map((c) => c?.data?.toJSON?.() ?? c?.data).filter(Boolean);
   }
   if (fallback instanceof Map) {
-    return Array.from(fallback.values()).map((c) => c?.data?.toJSON?.() ?? c?.data).filter(Boolean);
+    return Array.from(fallback.values())
+      .map((c) => c?.data?.toJSON?.() ?? c?.data)
+      .filter(Boolean);
   }
   return [];
 }
@@ -142,6 +150,7 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_KEY) {
 
 supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 const app = express();
+app.set("trust proxy", 1);
 app.use(express.json());
 
 client = new Client({
@@ -150,6 +159,13 @@ client = new Client({
 client.on("error", (err) => sendOwnerErrorDm("discordClientError", err));
 
 // ---------- Cookie & Session Helpers ----------
+function getEffectiveBaseUrl(req) {
+  const proto = req.get("x-forwarded-proto") || req.protocol || "http";
+  const host = req.get("x-forwarded-host") || req.get("host");
+  if (host) return `${proto}://${host}`.replace(/\/+$/, "");
+  return BASE_URL;
+}
+
 function parseCookies(req) {
   const header = req.headers?.cookie || "";
   const out = {};
@@ -170,7 +186,7 @@ function parseCookies(req) {
 }
 
 function getSigningSecret() {
-  return API_SECRET || DISCORD_CLIENT_SECRET || SUPABASE_SERVICE_KEY;
+  return API_SECRET || ROBLOX_CLIENT_SECRET || DISCORD_CLIENT_SECRET || SUPABASE_SERVICE_KEY;
 }
 
 function signToken(payloadObj) {
@@ -199,57 +215,90 @@ function verifyToken(token) {
   }
 }
 
-function setSessionCookie(res, sessionPayload) {
+function setSessionCookie(res, sessionPayload, effectiveBaseUrl = BASE_URL) {
   const token = signToken({
     ...sessionPayload,
     exp: Date.now() + SESSION_TTL_SECONDS * 1000,
   });
-  const isSecure = BASE_URL.startsWith("https://");
+  const isHttps = String(effectiveBaseUrl).startsWith("https://");
   const flags = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Lax",
+    isHttps ? "SameSite=None" : "SameSite=Lax",
     `Max-Age=${SESSION_TTL_SECONDS}`,
   ];
-  if (isSecure) flags.push("Secure");
+  if (isHttps) flags.push("Secure");
   res.setHeader("Set-Cookie", flags.join("; "));
 }
 
-function clearSessionCookie(res) {
-  const isSecure = BASE_URL.startsWith("https://");
+function clearSessionCookie(res, effectiveBaseUrl = BASE_URL) {
+  const isHttps = String(effectiveBaseUrl).startsWith("https://");
   const flags = [
     `${SESSION_COOKIE_NAME}=`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Lax",
+    isHttps ? "SameSite=None" : "SameSite=Lax",
     "Max-Age=0",
   ];
-  if (isSecure) flags.push("Secure");
+  if (isHttps) flags.push("Secure");
   res.setHeader("Set-Cookie", flags.join("; "));
 }
 
-function getDashboardSession(req) {
+function getRobloxSession(req) {
   const cookies = parseCookies(req);
   const parsed = verifyToken(cookies[SESSION_COOKIE_NAME]);
-  if (!parsed || !parsed.discord_user_id) return null;
+  if (!parsed || !parsed.roblox_user_id) return null;
   return parsed;
 }
 
-function requireDashboardSession(req, res, next) {
-  const session = getDashboardSession(req);
+function requireRobloxSession(req, res, next) {
+  const session = getRobloxSession(req);
   if (!session) {
     return res.status(401).json({
       ok: false,
-      detail: "Discord authentication required.",
-      loginUrl: "/auth/discord",
+      detail: "Please sign in with your Roblox account first.",
     });
   }
-  req.dashboardSession = session;
+  req.robloxSession = session;
   return next();
 }
 
-// ---------- Account, Catalog & Storage Helpers ----------
+// ---------- Roblox Lookup, Catalog & Storage Helpers ----------
+async function resolveRobloxProfile(input) {
+  const clean = String(input || "").trim();
+  if (!clean) return null;
+
+  if (/^\d+$/.test(clean)) {
+    const userId = Number(clean);
+    const resp = await fetch(`https://users.roblox.com/v1/users/${userId}`);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.id) return null;
+    return {
+      roblox_user_id: Number(data.id),
+      roblox_username: data.name || String(data.id),
+      display_name: data.displayName || data.name || String(data.id),
+    };
+  }
+
+  const resp = await fetch("https://users.roblox.com/v1/usernames/users", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
+  });
+  if (!resp.ok) return null;
+  const data = await resp.json();
+  const match = data?.data?.[0];
+  if (!match?.id) return null;
+
+  return {
+    roblox_user_id: Number(match.id),
+    roblox_username: match.name || clean,
+    display_name: match.displayName || match.name || clean,
+  };
+}
+
 function normalizeStoragePaths(rawPaths, fallbackSingle) {
   const list = [];
   const pushVal = (v) => {
@@ -267,40 +316,6 @@ function normalizeStoragePaths(rawPaths, fallbackSingle) {
   pushVal(rawPaths);
   pushVal(fallbackSingle);
   return list;
-}
-
-async function resolveRobloxForDiscord(discordUserId) {
-  const cleanId = String(discordUserId || "").trim();
-  if (!cleanId) return null;
-
-  const { data: linkRow } = await supabase
-    .from("linked_accounts")
-    .select("roblox_user_id, roblox_username")
-    .eq("discord_user_id", cleanId)
-    .maybeSingle();
-
-  if (linkRow?.roblox_user_id) {
-    return {
-      roblox_user_id: Number(linkRow.roblox_user_id),
-      roblox_username: linkRow.roblox_username || String(linkRow.roblox_user_id),
-    };
-  }
-
-  const { data: lookupRow } = await supabase
-    .from("discord_user_lookup")
-    .select("roblox_user_id, roblox_username")
-    .eq("discord_user_id", cleanId)
-    .not("roblox_user_id", "is", null)
-    .maybeSingle();
-
-  if (lookupRow?.roblox_user_id) {
-    return {
-      roblox_user_id: Number(lookupRow.roblox_user_id),
-      roblox_username: lookupRow.roblox_username || String(lookupRow.roblox_user_id),
-    };
-  }
-
-  return null;
 }
 
 async function getCatalogMap() {
@@ -336,13 +351,14 @@ async function getCatalogMap() {
     .from("products")
     .select("product_id, name, category, active, description, storage_path, storage_paths");
 
-  const rows = !prodErr && Array.isArray(prodRows)
-    ? prodRows
-    : (
-        await supabase
-          .from("products")
-          .select("product_id, name, description, storage_path")
-      ).data || [];
+  const rows =
+    !prodErr && Array.isArray(prodRows)
+      ? prodRows
+      : (
+          await supabase
+            .from("products")
+            .select("product_id, name, description, storage_path")
+        ).data || [];
 
   for (const row of rows) {
     const pid = String(row.product_id || "").trim();
@@ -382,65 +398,59 @@ async function resolveStorageDownloadUrl(storagePath) {
 }
 
 async function buildDashboardPayloadForSession(session) {
-  const discordUserId = String(session.discord_user_id);
-  const [linked, catalogMap] = await Promise.all([
-    resolveRobloxForDiscord(discordUserId),
-    getCatalogMap(),
-  ]);
+  const robloxUserId = Number(session.roblox_user_id);
+  const catalogMap = await getCatalogMap();
+
+  const { data: myLicRows, error: myLicErr } = await supabase
+    .from("licenses")
+    .select("product_id, created_at")
+    .eq("roblox_user_id", robloxUserId)
+    .order("created_at", { ascending: false });
+
+  if (myLicErr) throw myLicErr;
 
   const ownedProducts = [];
-  if (linked?.roblox_user_id) {
-    const { data: myLicRows, error: myLicErr } = await supabase
-      .from("licenses")
-      .select("product_id, created_at")
-      .eq("roblox_user_id", linked.roblox_user_id)
-      .order("created_at", { ascending: false });
+  const seen = new Set();
+  for (const row of myLicRows || []) {
+    const pid = String(row.product_id || "").trim();
+    if (!pid || seen.has(pid)) continue;
+    seen.add(pid);
 
-    if (myLicErr) throw myLicErr;
+    const meta = catalogMap.get(pid) || {
+      id: pid,
+      name: pid,
+      category: "System",
+      active: true,
+      description: "",
+      storage_paths: [],
+    };
+    const files = (meta.storage_paths || []).map((p, idx) => ({
+      index: idx,
+      label: p.split("/").pop() || `File ${idx + 1}`,
+    }));
 
-    const seen = new Set();
-    for (const row of myLicRows || []) {
-      const pid = String(row.product_id || "").trim();
-      if (!pid || seen.has(pid)) continue;
-      seen.add(pid);
-
-      const meta = catalogMap.get(pid) || {
-        id: pid,
-        name: pid,
-        category: "System",
-        active: true,
-        description: "",
-        storage_paths: [],
-      };
-      const files = (meta.storage_paths || []).map((p, idx) => ({
-        index: idx,
-        label: p.split("/").pop() || `File ${idx + 1}`,
-      }));
-
-      ownedProducts.push({
-        id: pid,
-        name: meta.name,
-        category: meta.category,
-        description: meta.description || "",
-        files,
-        acquired_at: row.created_at || null,
-      });
-    }
+    ownedProducts.push({
+      id: pid,
+      name: meta.name,
+      category: meta.category,
+      description: meta.description || "",
+      files,
+      acquired_at: row.created_at || null,
+    });
   }
 
   return {
     storeId: DEFAULT_STORE_ID,
     user: {
-      discord_user_id: session.discord_user_id,
-      username: session.username,
-      avatar_url: session.avatar_url,
+      roblox_user_id: robloxUserId,
+      roblox_username: session.roblox_username,
+      display_name: session.display_name || session.roblox_username,
     },
-    linked,
     ownedProducts,
   };
 }
 
-// ---------- Dashboard HTML (My Licences Only, No Admin Licence Table) ----------
+// ---------- Dashboard HTML (Roblox Login + My Licences) ----------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -483,12 +493,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .brand h1 { margin: 0; font-size: 18px; }
     .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
     .row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    button, a.btn {
+    input, button, a.btn {
       font-family: inherit; font-size: 13px; border-radius: 8px;
       border: 1px solid var(--border); background: var(--panel-2);
       color: var(--text); padding: 8px 12px; text-decoration: none;
-      cursor: pointer; font-weight: 600; display: inline-block;
     }
+    button, a.btn { cursor: pointer; font-weight: 600; display: inline-block; }
     .btn-primary { background: var(--accent); color: #06210f; border-color: var(--accent); }
     .btn-ghost { background: transparent; }
     main {
@@ -497,7 +507,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     .auth-banner {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
-      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
     }
     .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
     .owned-grid {
@@ -533,24 +543,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
     </div>
     <div class="row-actions">
-      <button class="btn-ghost" onclick="loadDashboardState()">Refresh</button>
+      <button class="btn-ghost" type="button" onclick="loadDashboardState()">Refresh</button>
     </div>
   </header>
 
   <main>
     <section class="auth-banner">
       <div>
-        <strong id="authTitle">Checking Discord session...</strong>
-        <div style="font-size: 12px; color: var(--muted);" id="authSub">Sign in with Discord to view your licences.</div>
+        <strong id="authTitle">Sign in with Roblox</strong>
+        <div style="font-size: 12px; color: var(--muted);" id="authSub">Enter your Roblox username or User ID to view and download your licences.</div>
       </div>
-      <div class="row-actions" id="authActions">
-        <a class="btn btn-primary" href="/auth/discord">Login with Discord</a>
-      </div>
+      <div class="row-actions" id="authActions"></div>
     </section>
 
     <section class="card">
       <h2 style="margin: 0; font-size: 16px;">My Licences</h2>
-      <div style="font-size: 12px; color: var(--muted); margin-top: 4px;" id="linkedInfo">Log in with Discord to check your linked Roblox account.</div>
+      <div style="font-size: 12px; color: var(--muted); margin-top: 4px;" id="linkedInfo">Sign in with your Roblox account above to view your licences.</div>
       <div class="owned-grid" id="ownedGrid"></div>
       <div class="status-msg" id="statusMsg"></div>
     </section>
@@ -560,8 +568,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let state = {
       storeId: "st_green_assets_hub",
       authenticated: false,
+      oauthConfigured: false,
       user: null,
-      linked: null,
       ownedProducts: []
     };
 
@@ -573,14 +581,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       try {
         const meRes = await fetch("/api/dashboard/me", { credentials: "same-origin", cache: "no-store" });
         const meData = await meRes.json().catch(() => ({}));
+        state.oauthConfigured = Boolean(meData.oauthConfigured);
+
         if (!meData.authenticated) {
-          state = {
-            storeId: "st_green_assets_hub",
-            authenticated: false,
-            user: null,
-            linked: null,
-            ownedProducts: []
-          };
+          state.authenticated = false;
+          state.user = null;
+          state.ownedProducts = [];
           renderAll();
           return;
         }
@@ -594,8 +600,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         state = {
           storeId: data.storeId || "st_green_assets_hub",
           authenticated: true,
+          oauthConfigured: state.oauthConfigured,
           user: data.user || null,
-          linked: data.linked || null,
           ownedProducts: Array.isArray(data.ownedProducts) ? data.ownedProducts : []
         };
         renderAll();
@@ -604,8 +610,43 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       }
     }
 
-    async function logoutDiscord() {
+    async function loginWithRoblox(e) {
+      e.preventDefault();
+      const input = document.getElementById("robloxLoginInput");
+      const btn = document.getElementById("robloxLoginBtn");
+      const value = input ? input.value.trim() : "";
+      if (!value) return;
+
+      btn.disabled = true;
+      btn.textContent = "Signing in...";
+      setStatus("Looking up Roblox account...");
+
+      try {
+        const res = await fetch("/auth/roblox/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ roblox_user: value }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.detail || "Could not sign in with Roblox.");
+        }
+        setStatus("Signed in as " + data.user.roblox_username + ".");
+        await loadDashboardState();
+      } catch (err) {
+        setStatus(err.message);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Login";
+        }
+      }
+    }
+
+    async function logoutRoblox() {
       await fetch("/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+      setStatus("Signed out.");
       await loadDashboardState();
     }
 
@@ -642,13 +683,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const actionsEl = document.getElementById("authActions");
 
       if (state.authenticated && state.user) {
-        titleEl.textContent = "Signed in as " + (state.user.username || "Discord User");
-        subEl.textContent = "Discord ID: " + state.user.discord_user_id;
-        actionsEl.innerHTML = '<button class="btn-ghost" onclick="logoutDiscord()">Logout</button>';
+        titleEl.textContent = "Signed in as " + state.user.roblox_username;
+        subEl.textContent = "Roblox User ID: " + state.user.roblox_user_id;
+        actionsEl.innerHTML = '<button class="btn-ghost" type="button" onclick="logoutRoblox()">Logout</button>';
       } else {
-        titleEl.textContent = "Not signed in";
-        subEl.textContent = "Sign in with Discord to view your licences.";
-        actionsEl.innerHTML = '<a class="btn btn-primary" href="/auth/discord">Login with Discord</a>';
+        titleEl.textContent = "Sign in with Roblox";
+        subEl.textContent = "Enter your Roblox username or User ID to view and download your licences.";
+        const oauthBtn = state.oauthConfigured
+          ? '<a class="btn btn-primary" href="/auth/roblox">Login with Roblox OAuth</a>'
+          : "";
+        actionsEl.innerHTML =
+          oauthBtn +
+          '<form class="row-actions" onsubmit="loginWithRoblox(event)">' +
+            '<input id="robloxLoginInput" type="text" placeholder="Roblox Username or User ID" required style="width:220px;" />' +
+            '<button id="robloxLoginBtn" class="btn-primary" type="submit">Login</button>' +
+          "</form>";
       }
     }
 
@@ -656,29 +705,23 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const linkedInfo = document.getElementById("linkedInfo");
       const grid = document.getElementById("ownedGrid");
 
-      if (!state.authenticated) {
-        linkedInfo.textContent = "Click Login with Discord above to view your licences.";
+      if (!state.authenticated || !state.user) {
+        linkedInfo.textContent = "Sign in with your Roblox account above to view your licences.";
         grid.innerHTML = "";
         return;
       }
 
-      if (!state.linked) {
-        linkedInfo.textContent = "Your Discord account is not linked to a Roblox account yet. Run /link in Discord first.";
-        grid.innerHTML = "";
-        return;
-      }
-
-      linkedInfo.textContent = "Linked Roblox Account: " + state.linked.roblox_username + " (" + state.linked.roblox_user_id + ")";
+      linkedInfo.textContent = "Roblox Account: " + state.user.roblox_username + " (" + state.user.roblox_user_id + ")";
 
       if (!state.ownedProducts.length) {
-        grid.innerHTML = '<div style="color:var(--muted);font-size:13px;">You do not own any licences yet.</div>';
+        grid.innerHTML = '<div style="color:var(--muted);font-size:13px;">No licences found for this Roblox account yet.</div>';
         return;
       }
 
       grid.innerHTML = state.ownedProducts.map((item) => {
         const buttons = item.files && item.files.length
           ? item.files.map((f) =>
-              '<button class="btn-primary" onclick="downloadProductFile(\'' + item.id + '\', ' + f.index + ', this)">Download ' + f.label + "</button>"
+              '<button class="btn-primary" type="button" onclick="downloadProductFile(\'' + item.id + '\', ' + f.index + ', this)">Download ' + f.label + "</button>"
             ).join("")
           : '<span style="color:var(--muted);font-size:12px;">No file uploaded yet</span>';
 
@@ -705,57 +748,78 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
-// ---------- Discord OAuth2 Routes ----------
-app.get("/auth/discord", (req, res) => {
-  if (!CLIENT_ID || !DISCORD_CLIENT_SECRET) {
-    return res
-      .status(500)
-      .send("CLIENT_ID or DISCORD_CLIENT_SECRET is not configured on the server.");
+// ---------- Roblox Login & OAuth2 Routes ----------
+app.post("/auth/roblox/login", async (req, res) => {
+  const input = String(req.body?.roblox_user || "").trim();
+  if (!input) {
+    return res.status(400).json({ ok: false, detail: "Enter a Roblox username or User ID." });
   }
 
+  try {
+    const profile = await resolveRobloxProfile(input);
+    if (!profile) {
+      return res.status(404).json({ ok: false, detail: "Roblox account not found." });
+    }
+
+    const effectiveBase = getEffectiveBaseUrl(req);
+    setSessionCookie(res, profile, effectiveBase);
+    return res.json({ ok: true, user: profile });
+  } catch (err) {
+    await sendOwnerErrorDm("auth:robloxLogin", err);
+    return res.status(500).json({ ok: false, detail: "Failed to verify Roblox account." });
+  }
+});
+
+app.get("/auth/roblox", (req, res) => {
+  if (!ROBLOX_CLIENT_ID || !ROBLOX_CLIENT_SECRET) {
+    return res.redirect("/dashboard");
+  }
+
+  const effectiveBase = getEffectiveBaseUrl(req);
   const state = crypto.randomBytes(16).toString("hex");
-  const isSecure = BASE_URL.startsWith("https://");
+  const isHttps = effectiveBase.startsWith("https://");
   const flags = [
     `${OAUTH_STATE_COOKIE}=${state}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Lax",
+    isHttps ? "SameSite=None" : "SameSite=Lax",
     "Max-Age=600",
   ];
-  if (isSecure) flags.push("Secure");
+  if (isHttps) flags.push("Secure");
   res.setHeader("Set-Cookie", flags.join("; "));
 
-  const redirectUri = `${BASE_URL}/auth/discord/callback`;
-  const authUrl = new URL("https://discord.com/api/oauth2/authorize");
-  authUrl.searchParams.set("client_id", CLIENT_ID);
+  const redirectUri = `${effectiveBase}/auth/roblox/callback`;
+  const authUrl = new URL("https://apis.roblox.com/oauth/v1/authorize");
+  authUrl.searchParams.set("client_id", ROBLOX_CLIENT_ID);
   authUrl.searchParams.set("redirect_uri", redirectUri);
   authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("scope", "identify");
+  authUrl.searchParams.set("scope", "openid profile");
   authUrl.searchParams.set("state", state);
 
-  return res.redirect(authUrl.toString());
+  return res.redirect(302, authUrl.toString());
 });
 
-app.get("/auth/discord/callback", async (req, res) => {
+app.get("/auth/roblox/callback", async (req, res) => {
   const code = String(req.query.code || "");
   const state = String(req.query.state || "");
   const cookies = parseCookies(req);
+  const effectiveBase = getEffectiveBaseUrl(req);
 
   if (!code || !state || cookies[OAUTH_STATE_COOKIE] !== state) {
-    return res.status(400).send("Invalid OAuth state. Please try logging in again.");
+    return res.status(400).send("Invalid Roblox OAuth state. Please try again.");
   }
 
   try {
-    const redirectUri = `${BASE_URL}/auth/discord/callback`;
+    const redirectUri = `${effectiveBase}/auth/roblox/callback`;
     const body = new URLSearchParams({
-      client_id: CLIENT_ID,
-      client_secret: DISCORD_CLIENT_SECRET,
+      client_id: ROBLOX_CLIENT_ID,
+      client_secret: ROBLOX_CLIENT_SECRET,
       grant_type: "authorization_code",
       code,
       redirect_uri: redirectUri,
     });
 
-    const tokenResp = await fetch("https://discord.com/api/oauth2/token", {
+    const tokenResp = await fetch("https://apis.roblox.com/oauth/v1/token", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: body.toString(),
@@ -763,39 +827,44 @@ app.get("/auth/discord/callback", async (req, res) => {
 
     if (!tokenResp.ok) {
       const errText = await tokenResp.text();
-      await sendOwnerErrorDm("oauth:token", errText);
-      return res.status(502).send("Failed to exchange Discord login code.");
+      await sendOwnerErrorDm("robloxOauth:token", errText);
+      return res.status(502).send("Failed to exchange Roblox login code.");
     }
 
     const tokenJson = await tokenResp.json();
-    const userResp = await fetch("https://discord.com/api/users/@me", {
+    const userResp = await fetch("https://apis.roblox.com/oauth/v1/userinfo", {
       headers: { Authorization: `Bearer ${tokenJson.access_token}` },
     });
 
     if (!userResp.ok) {
-      return res.status(502).send("Failed to fetch Discord profile.");
+      return res.status(502).send("Failed to fetch Roblox user profile.");
     }
 
-    const discordUser = await userResp.json();
-    const avatarUrl = discordUser.avatar
-      ? `https://cdn.discordapp.com/avatars/${discordUser.id}/${discordUser.avatar}.png`
-      : "https://cdn.discordapp.com/embed/avatars/0.png";
+    const rbxUser = await userResp.json();
+    const robloxUserId = Number(rbxUser.sub);
+    if (!robloxUserId) {
+      return res.status(502).send("Invalid Roblox user ID returned.");
+    }
 
-    setSessionCookie(res, {
-      discord_user_id: String(discordUser.id),
-      username: discordUser.global_name || discordUser.username || "Discord User",
-      avatar_url: avatarUrl,
-    });
+    setSessionCookie(
+      res,
+      {
+        roblox_user_id: robloxUserId,
+        roblox_username: rbxUser.preferred_username || rbxUser.name || String(robloxUserId),
+        display_name: rbxUser.nickname || rbxUser.name || String(robloxUserId),
+      },
+      effectiveBase
+    );
 
     return res.redirect("/dashboard");
   } catch (err) {
-    await sendOwnerErrorDm("oauth:callback", err);
-    return res.status(500).send("Unexpected authentication error.");
+    await sendOwnerErrorDm("robloxOauth:callback", err);
+    return res.status(500).send("Unexpected Roblox login error.");
   }
 });
 
-app.post("/auth/logout", (_req, res) => {
-  clearSessionCookie(res);
+app.post("/auth/logout", (req, res) => {
+  clearSessionCookie(res, getEffectiveBaseUrl(req));
   return res.json({ ok: true });
 });
 
@@ -817,23 +886,25 @@ app.get("/dashboard", (_req, res) => {
 });
 
 app.get("/api/dashboard/me", (req, res) => {
-  const session = getDashboardSession(req);
+  const session = getRobloxSession(req);
+  const oauthConfigured = Boolean(ROBLOX_CLIENT_ID && ROBLOX_CLIENT_SECRET);
   if (!session) {
-    return res.json({ authenticated: false, user: null });
+    return res.json({ authenticated: false, oauthConfigured, user: null });
   }
   return res.json({
     authenticated: true,
+    oauthConfigured,
     user: {
-      discord_user_id: session.discord_user_id,
-      username: session.username,
-      avatar_url: session.avatar_url,
+      roblox_user_id: session.roblox_user_id,
+      roblox_username: session.roblox_username,
+      display_name: session.display_name || session.roblox_username,
     },
   });
 });
 
-app.get("/api/dashboard/state", requireDashboardSession, async (req, res) => {
+app.get("/api/dashboard/state", requireRobloxSession, async (req, res) => {
   try {
-    const payload = await buildDashboardPayloadForSession(req.dashboardSession);
+    const payload = await buildDashboardPayloadForSession(req.robloxSession);
     return res.json({ ok: true, ...payload });
   } catch (err) {
     await sendOwnerErrorDm("dashboard:getState", err);
@@ -841,7 +912,7 @@ app.get("/api/dashboard/state", requireDashboardSession, async (req, res) => {
   }
 });
 
-app.post("/api/dashboard/download/:productId", requireDashboardSession, async (req, res) => {
+app.post("/api/dashboard/download/:productId", requireRobloxSession, async (req, res) => {
   const productId = String(req.params.productId || "").trim();
   const fileIndex = Math.max(0, Number(req.body?.file_index) || 0);
   if (!productId) {
@@ -849,18 +920,12 @@ app.post("/api/dashboard/download/:productId", requireDashboardSession, async (r
   }
 
   try {
-    const linked = await resolveRobloxForDiscord(req.dashboardSession.discord_user_id);
-    if (!linked?.roblox_user_id) {
-      return res.status(403).json({
-        ok: false,
-        detail: "Your Discord account is not linked to a Roblox account. Run /link in Discord first.",
-      });
-    }
+    const robloxUserId = Number(req.robloxSession.roblox_user_id);
 
     const { data: licenseRow, error: licErr } = await supabase
       .from("licenses")
       .select("product_id")
-      .eq("roblox_user_id", linked.roblox_user_id)
+      .eq("roblox_user_id", robloxUserId)
       .eq("product_id", productId)
       .limit(1)
       .maybeSingle();
@@ -869,7 +934,7 @@ app.post("/api/dashboard/download/:productId", requireDashboardSession, async (r
     if (!licenseRow) {
       return res.status(403).json({
         ok: false,
-        detail: "Access denied: you do not own a licence for this product.",
+        detail: "Access denied: this Roblox account does not own a licence for this product.",
       });
     }
 
