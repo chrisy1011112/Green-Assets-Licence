@@ -10,7 +10,7 @@ const {
   EmbedBuilder,
 } = require("discord.js");
 
-const { loadCogs, getAllCommandBuilders, dispatchInteraction } = require("./cogs");
+const cogsModule = require("./cogs");
 
 const PORT = Number(process.env.PORT || 3000);
 const BASE_URL = String(process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(
@@ -30,22 +30,21 @@ const STORAGE_BUCKET = String(process.env.SUPABASE_STORAGE_BUCKET || "assets").t
 const PRODUCTS_URL =
   String(process.env.PRODUCTS_URL || "").trim() ||
   "https://raw.githubusercontent.com/chrisy1011112/Green-Assets-Licence/main/products.json";
-const DOWNLOAD_TTL_HOURS = Math.max(1, Number(process.env.DOWNLOAD_TTL_HOURS || 24) || 24);
 const SESSION_COOKIE_NAME = "ga_session";
 const OAUTH_STATE_COOKIE = "ga_oauth_state";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 const DEFAULT_STORE_ID = "st_green_assets_hub";
 const DEFAULT_PRODUCTS = [
-  { id: "Chat-tag", name: "Chat-tag", category: "System", active: true, owners: [] },
-  { id: "Cadbury Fingers", name: "Cadbury Fingers", category: "Retail Prop", active: true, owners: [] },
-  { id: "Matchmakers", name: "Matchmakers", category: "Retail Prop", active: true, owners: [] },
-  { id: "Pringles", name: "Pringles", category: "Retail Prop", active: true, owners: [] },
-  { id: "Weetabix", name: "Weetabix", category: "Retail Prop", active: true, owners: [] },
-  { id: "McVitie's Jaffa Cakes", name: "McVitie's Jaffa Cakes", category: "Retail Prop", active: true, owners: [] },
-  { id: "Mr Kipling Cherry Bakewells", name: "Mr Kipling Cherry Bakewells", category: "Retail Prop", active: true, owners: [] },
-  { id: "Mr Kipling French Fancies", name: "Mr Kipling French Fancies", category: "Retail Prop", active: true, owners: [] },
-  { id: "Maltesers", name: "Maltesers", category: "Retail Prop", active: true, owners: [] },
+  { id: "Chat-tag", name: "Chat-tag", category: "System", active: true, storage_paths: [] },
+  { id: "Cadbury Fingers", name: "Cadbury Fingers", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "Matchmakers", name: "Matchmakers", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "Pringles", name: "Pringles", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "Weetabix", name: "Weetabix", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "McVitie's Jaffa Cakes", name: "McVitie's Jaffa Cakes", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "Mr Kipling Cherry Bakewells", name: "Mr Kipling Cherry Bakewells", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "Mr Kipling French Fancies", name: "Mr Kipling French Fancies", category: "Retail Prop", active: true, storage_paths: [] },
+  { id: "Maltesers", name: "Maltesers", category: "Retail Prop", active: true, storage_paths: [] },
 ];
 
 let client = null;
@@ -53,6 +52,35 @@ let supabase = null;
 let discordReady = false;
 let commands = [];
 const pendingErrorAlerts = [];
+
+// ---------- Cogs Loader Wrapper ----------
+async function initCogs() {
+  if (typeof cogsModule.loadCogs === "function") {
+    await cogsModule.loadCogs();
+  }
+}
+
+function resolveCommandBuilders() {
+  if (typeof cogsModule.getAllCommandBuilders === "function") {
+    const res = cogsModule.getAllCommandBuilders();
+    if (Array.isArray(res)) return res;
+    if (res instanceof Map) return Array.from(res.values()).map((c) => c?.data?.toJSON?.() ?? c?.data).filter(Boolean);
+  }
+  const fallback = cogsModule.commands || cogsModule.cogs;
+  if (Array.isArray(fallback)) {
+    return fallback.map((c) => c?.data?.toJSON?.() ?? c?.data).filter(Boolean);
+  }
+  if (fallback instanceof Map) {
+    return Array.from(fallback.values()).map((c) => c?.data?.toJSON?.() ?? c?.data).filter(Boolean);
+  }
+  return [];
+}
+
+async function handleCogInteraction(interaction, ctx) {
+  if (typeof cogsModule.dispatchInteraction === "function") {
+    return cogsModule.dispatchInteraction(interaction, ctx);
+  }
+}
 
 // ---------- Error Alerts ----------
 function formatErrorReason(err) {
@@ -221,60 +249,204 @@ function requireDashboardSession(req, res, next) {
   return next();
 }
 
-// ---------- Supabase Dashboard Helpers ----------
-async function fetchSupabaseDashboardState() {
-  const { data: prodRows, error: prodErr } = await supabase
-    .from("products")
-    .select("product_id, store_id, name, category, active")
-    .order("name", { ascending: true });
+// ---------- Account, Catalog & Storage Helpers ----------
+function normalizeStoragePaths(rawPaths, fallbackSingle) {
+  const list = [];
+  const pushVal = (v) => {
+    if (Array.isArray(v)) {
+      v.forEach(pushVal);
+      return;
+    }
+    if (typeof v === "string") {
+      for (const part of v.split(/[\r\n,]+/)) {
+        const clean = part.trim();
+        if (clean && !list.includes(clean)) list.push(clean);
+      }
+    }
+  };
+  pushVal(rawPaths);
+  pushVal(fallbackSingle);
+  return list;
+}
 
-  const { data: licRows, error: licErr } = await supabase
-    .from("licenses")
-    .select("product_id, roblox_user_id");
-  if (licErr) throw licErr;
+async function resolveRobloxForDiscord(discordUserId) {
+  const cleanId = String(discordUserId || "").trim();
+  if (!cleanId) return null;
 
-  const ownersByProduct = new Map();
-  for (const row of licRows || []) {
-    const pid = String(row.product_id || "").trim();
-    const uid = String(row.roblox_user_id ?? "").trim();
-    if (!pid || !uid) continue;
-    if (!ownersByProduct.has(pid)) ownersByProduct.set(pid, new Set());
-    ownersByProduct.get(pid).add(uid);
+  const { data: linkRow } = await supabase
+    .from("linked_accounts")
+    .select("roblox_user_id, roblox_username")
+    .eq("discord_user_id", cleanId)
+    .maybeSingle();
+
+  if (linkRow?.roblox_user_id) {
+    return {
+      roblox_user_id: Number(linkRow.roblox_user_id),
+      roblox_username: linkRow.roblox_username || String(linkRow.roblox_user_id),
+    };
   }
 
-  const baseList =
-    !prodErr && Array.isArray(prodRows) && prodRows.length > 0
-      ? prodRows.map((row) => {
-          const id = String(row.product_id || "").trim();
-          const name = String(row.name || id).trim();
-          const category = row.category
-            ? String(row.category)
-            : name === "Chat-tag"
-            ? "System"
-            : "Retail Prop";
-          const active = typeof row.active === "boolean" ? row.active : true;
-          return { id, name, category, active };
-        })
-      : DEFAULT_PRODUCTS;
+  const { data: lookupRow } = await supabase
+    .from("discord_user_lookup")
+    .select("roblox_user_id, roblox_username")
+    .eq("discord_user_id", cleanId)
+    .not("roblox_user_id", "is", null)
+    .maybeSingle();
 
-  const products = baseList.map((item) => ({
-    ...item,
-    owners: Array.from(ownersByProduct.get(item.id) || []),
-  }));
+  if (lookupRow?.roblox_user_id) {
+    return {
+      roblox_user_id: Number(lookupRow.roblox_user_id),
+      roblox_username: lookupRow.roblox_username || String(lookupRow.roblox_user_id),
+    };
+  }
+
+  return null;
+}
+
+async function getCatalogMap() {
+  const map = new Map();
+  for (const item of DEFAULT_PRODUCTS) {
+    map.set(item.id, { ...item });
+  }
+
+  try {
+    const resp = await fetch(PRODUCTS_URL);
+    if (resp.ok) {
+      const json = await resp.json();
+      if (json?.products && typeof json.products === "object") {
+        for (const [pid, val] of Object.entries(json.products)) {
+          const prev = map.get(pid) || {};
+          const paths = normalizeStoragePaths(val?.storage_paths, val?.storage_path || prev.storage_paths);
+          map.set(pid, {
+            id: pid,
+            name: val?.name || prev.name || pid,
+            category: val?.category || prev.category || (pid === "Chat-tag" ? "System" : "Retail Prop"),
+            active: typeof val?.active === "boolean" ? val.active : prev.active ?? true,
+            description: val?.description || prev.description || "",
+            storage_paths: paths,
+          });
+        }
+      }
+    }
+  } catch (_err) {
+    // Fallback to Supabase/defaults
+  }
+
+  const { data: prodRows, error: prodErr } = await supabase
+    .from("products")
+    .select("product_id, name, category, active, description, storage_path, storage_paths");
+
+  const rows = !prodErr && Array.isArray(prodRows)
+    ? prodRows
+    : (
+        await supabase
+          .from("products")
+          .select("product_id, name, description, storage_path")
+      ).data || [];
+
+  for (const row of rows) {
+    const pid = String(row.product_id || "").trim();
+    if (!pid) continue;
+    const prev = map.get(pid) || {};
+    const paths = normalizeStoragePaths(
+      row.storage_paths || prev.storage_paths,
+      row.storage_path || prev.storage_paths
+    );
+    map.set(pid, {
+      id: pid,
+      name: String(row.name || prev.name || pid).trim(),
+      category: row.category || prev.category || (pid === "Chat-tag" ? "System" : "Retail Prop"),
+      active: typeof row.active === "boolean" ? row.active : prev.active ?? true,
+      description: row.description || prev.description || "",
+      storage_paths: paths,
+    });
+  }
+
+  return map;
+}
+
+async function resolveStorageDownloadUrl(storagePath) {
+  const cleanPath = String(storagePath || "").trim();
+  if (!cleanPath) return null;
+  if (/^https?:\/\//i.test(cleanPath)) return cleanPath;
+
+  const { data: signed, error } = await supabase.storage
+    .from(STORAGE_BUCKET)
+    .createSignedUrl(cleanPath, 120, { download: true });
+
+  if (error || !signed?.signedUrl) {
+    await sendOwnerErrorDm("createSignedUrl", error?.message || `Failed to sign ${cleanPath}`);
+    return null;
+  }
+  return signed.signedUrl;
+}
+
+async function buildDashboardPayloadForSession(session) {
+  const discordUserId = String(session.discord_user_id);
+  const [linked, catalogMap] = await Promise.all([
+    resolveRobloxForDiscord(discordUserId),
+    getCatalogMap(),
+  ]);
+
+  const ownedProducts = [];
+  if (linked?.roblox_user_id) {
+    const { data: myLicRows, error: myLicErr } = await supabase
+      .from("licenses")
+      .select("product_id, created_at")
+      .eq("roblox_user_id", linked.roblox_user_id)
+      .order("created_at", { ascending: false });
+
+    if (myLicErr) throw myLicErr;
+
+    const seen = new Set();
+    for (const row of myLicRows || []) {
+      const pid = String(row.product_id || "").trim();
+      if (!pid || seen.has(pid)) continue;
+      seen.add(pid);
+
+      const meta = catalogMap.get(pid) || {
+        id: pid,
+        name: pid,
+        category: "System",
+        active: true,
+        description: "",
+        storage_paths: [],
+      };
+      const files = (meta.storage_paths || []).map((p, idx) => ({
+        index: idx,
+        label: p.split("/").pop() || `File ${idx + 1}`,
+      }));
+
+      ownedProducts.push({
+        id: pid,
+        name: meta.name,
+        category: meta.category,
+        description: meta.description || "",
+        files,
+        acquired_at: row.created_at || null,
+      });
+    }
+  }
 
   return {
     storeId: DEFAULT_STORE_ID,
-    products,
+    user: {
+      discord_user_id: session.discord_user_id,
+      username: session.username,
+      avatar_url: session.avatar_url,
+    },
+    linked,
+    ownedProducts,
   };
 }
 
-// ---------- Dashboard HTML (No Product Editing) ----------
+// ---------- Dashboard HTML (My Licences Only, No Admin Licence Table) ----------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Green Assets — License Dashboard</title>
+  <title>Green Assets — My Licences</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -285,8 +457,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       --muted: #8b9bb0;
       --accent: #22c55e;
       --accent-dim: rgba(34, 197, 94, 0.14);
-      --danger: #ef4444;
-      --danger-dim: rgba(239, 68, 68, 0.14);
     }
     * { box-sizing: border-box; }
     body {
@@ -312,121 +482,158 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     .brand h1 { margin: 0; font-size: 18px; }
     .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
-    .api-bar, .toolbar, .row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    input, select, button, a.btn {
+    .row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    button, a.btn {
       font-family: inherit; font-size: 13px; border-radius: 8px;
       border: 1px solid var(--border); background: var(--panel-2);
       color: var(--text); padding: 8px 12px; text-decoration: none;
+      cursor: pointer; font-weight: 600; display: inline-block;
     }
-    button, a.btn { cursor: pointer; font-weight: 600; display: inline-block; }
     .btn-primary { background: var(--accent); color: #06210f; border-color: var(--accent); }
     .btn-ghost { background: transparent; }
     main {
-      max-width: 1200px; margin: 24px auto; padding: 0 20px 48px;
+      max-width: 1100px; margin: 24px auto; padding: 0 20px 48px;
       display: grid; gap: 20px;
     }
     .auth-banner {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
       background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px;
     }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
-    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-    .stat-label { font-size: 12px; color: var(--muted); }
-    .stat-value { font-size: 24px; font-weight: 700; margin-top: 6px; }
-    .grid-2 { display: grid; grid-template-columns: 1.5fr 1fr; gap: 18px; }
-    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; }
-    .badge { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
-    .badge-ok { background: var(--accent-dim); color: #86efac; }
-    .badge-off { background: var(--danger-dim); color: #fca5a5; }
-    .form-stack { display: grid; gap: 10px; }
-    .status-msg { font-size: 12px; color: var(--muted); margin-top: 8px; min-height: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    .owned-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .owned-item {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .badge {
+      display: inline-block; padding: 3px 8px; border-radius: 999px;
+      font-size: 11px; font-weight: 600; background: var(--accent-dim); color: #86efac;
+    }
+    .status-msg { font-size: 12px; color: var(--muted); margin-top: 12px; min-height: 16px; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
-      <div class="dot" id="healthDot"></div>
+      <div class="dot"></div>
       <div>
-        <h1>Green Assets License Dashboard</h1>
-        <p>Store: <strong id="storeLabel">st_green_assets_hub</strong> • Read-Only Catalog</p>
+        <h1>Green Assets — My Licences</h1>
+        <p>Store: <strong id="storeLabel">st_green_assets_hub</strong></p>
       </div>
     </div>
-    <div class="api-bar">
-      <input id="apiUrlInput" type="text" style="width: 250px;" value="" placeholder="API Base URL (blank = same origin)" />
-      <button class="btn-ghost" onclick="loadDashboardState()">Sync Supabase</button>
-      <button class="btn-ghost" onclick="pingApi()">Check API</button>
-      <button class="btn-ghost" onclick="exportJson()">Export JSON</button>
+    <div class="row-actions">
+      <button class="btn-ghost" onclick="loadDashboardState()">Refresh</button>
     </div>
   </header>
 
   <main>
-    <section class="auth-banner" id="authBanner">
+    <section class="auth-banner">
       <div>
         <strong id="authTitle">Checking Discord session...</strong>
-        <div style="font-size: 12px; color: var(--muted);" id="authSub">Dashboard API routes require a valid Discord session cookie.</div>
+        <div style="font-size: 12px; color: var(--muted);" id="authSub">Sign in with Discord to view your licences.</div>
       </div>
       <div class="row-actions" id="authActions">
         <a class="btn btn-primary" href="/auth/discord">Login with Discord</a>
       </div>
     </section>
 
-    <section class="stats">
-      <div class="card"><div class="stat-label">Total Products</div><div class="stat-value" id="statProducts">0</div></div>
-      <div class="card"><div class="stat-label">Active Products</div><div class="stat-value" id="statActive">0</div></div>
-      <div class="card"><div class="stat-label">Licensed Users</div><div class="stat-value" id="statUsers">0</div></div>
-      <div class="card"><div class="stat-label">API Status</div><div class="stat-value" id="statApi" style="font-size: 16px; margin-top: 10px;">Checking...</div></div>
-    </section>
-
-    <section class="grid-2">
-      <div class="card">
-        <div class="toolbar">
-          <input id="searchInput" type="text" placeholder="Search products..." oninput="renderProducts()" style="width: 220px;" />
-          <select id="categoryFilter" onchange="renderProducts()">
-            <option value="ALL">All Categories</option>
-            <option value="System">System</option>
-            <option value="Retail Prop">Retail Prop</option>
-            <option value="Airport Prop">Airport Prop</option>
-          </select>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Product</th>
-              <th>Category</th>
-              <th>Status</th>
-              <th>Licensed Owners (Click to Revoke)</th>
-            </tr>
-          </thead>
-          <tbody id="productTableBody"></tbody>
-        </table>
-      </div>
-
-      <div class="card">
-        <h2 style="margin: 0 0 12px; font-size: 15px;">Grant Roblox User License</h2>
-        <form class="form-stack" onsubmit="grantLicense(event)">
-          <select id="licenseProductSelect"></select>
-          <input id="licenseUserId" type="number" placeholder="Roblox User ID (e.g. 12345678)" required />
-          <button class="btn-primary" type="submit">Grant License</button>
-        </form>
-        <div class="status-msg" id="statusMsg"></div>
-      </div>
+    <section class="card">
+      <h2 style="margin: 0; font-size: 16px;">My Licences</h2>
+      <div style="font-size: 12px; color: var(--muted); margin-top: 4px;" id="linkedInfo">Log in with Discord to check your linked Roblox account.</div>
+      <div class="owned-grid" id="ownedGrid"></div>
+      <div class="status-msg" id="statusMsg"></div>
     </section>
   </main>
 
   <script>
-    let state = { storeId: "st_green_assets_hub", products: [] };
-    let sessionInfo = { authenticated: false, user: null };
-
-    function getBaseUrl() {
-      const raw = document.getElementById("apiUrlInput").value.trim().replace(/\\/+$/, "");
-      return raw || window.location.origin;
-    }
+    let state = {
+      storeId: "st_green_assets_hub",
+      authenticated: false,
+      user: null,
+      linked: null,
+      ownedProducts: []
+    };
 
     function setStatus(msg) {
       document.getElementById("statusMsg").textContent = msg;
+    }
+
+    async function loadDashboardState() {
+      try {
+        const meRes = await fetch("/api/dashboard/me", { credentials: "same-origin", cache: "no-store" });
+        const meData = await meRes.json().catch(() => ({}));
+        if (!meData.authenticated) {
+          state = {
+            storeId: "st_green_assets_hub",
+            authenticated: false,
+            user: null,
+            linked: null,
+            ownedProducts: []
+          };
+          renderAll();
+          return;
+        }
+
+        const res = await fetch("/api/dashboard/state", { credentials: "same-origin", cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.detail || "HTTP " + res.status);
+        }
+
+        state = {
+          storeId: data.storeId || "st_green_assets_hub",
+          authenticated: true,
+          user: data.user || null,
+          linked: data.linked || null,
+          ownedProducts: Array.isArray(data.ownedProducts) ? data.ownedProducts : []
+        };
+        renderAll();
+      } catch (err) {
+        setStatus(err.message);
+      }
+    }
+
+    async function logoutDiscord() {
+      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+      await loadDashboardState();
+    }
+
+    async function downloadProductFile(productId, fileIndex, buttonEl) {
+      const originalText = buttonEl.textContent;
+      buttonEl.disabled = true;
+      buttonEl.textContent = "Preparing...";
+      setStatus("Generating download link...");
+
+      try {
+        const res = await fetch("/api/dashboard/download/" + encodeURIComponent(productId), {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ file_index: fileIndex }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok === false) {
+          throw new Error(data.detail || "HTTP " + res.status);
+        }
+        window.location.href = data.download_url;
+        setStatus("Download started for " + (data.product_name || productId) + ".");
+      } catch (err) {
+        setStatus("Download failed: " + err.message);
+      } finally {
+        buttonEl.disabled = false;
+        buttonEl.textContent = originalText;
+      }
     }
 
     function renderAuthBanner() {
@@ -434,196 +641,66 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const subEl = document.getElementById("authSub");
       const actionsEl = document.getElementById("authActions");
 
-      if (sessionInfo.authenticated && sessionInfo.user) {
-        titleEl.textContent = "Signed in as " + (sessionInfo.user.username || "Discord User");
-        subEl.textContent = "Discord ID: " + sessionInfo.user.discord_user_id + " • Session cookie active.";
+      if (state.authenticated && state.user) {
+        titleEl.textContent = "Signed in as " + (state.user.username || "Discord User");
+        subEl.textContent = "Discord ID: " + state.user.discord_user_id;
         actionsEl.innerHTML = '<button class="btn-ghost" onclick="logoutDiscord()">Logout</button>';
       } else {
-        titleEl.textContent = "Discord session required";
-        subEl.textContent = "Sign in with Discord to load and manage licenses.";
-        actionsEl.innerHTML = '<a class="btn btn-primary" href="' + getBaseUrl() + '/auth/discord">Login with Discord</a>';
+        titleEl.textContent = "Not signed in";
+        subEl.textContent = "Sign in with Discord to view your licences.";
+        actionsEl.innerHTML = '<a class="btn btn-primary" href="/auth/discord">Login with Discord</a>';
       }
     }
 
-    async function checkSession() {
-      try {
-        const res = await fetch(getBaseUrl() + "/api/dashboard/me", {
-          credentials: "same-origin",
-          cache: "no-store",
-        });
-        const data = await res.json().catch(() => ({}));
-        sessionInfo = {
-          authenticated: Boolean(data.authenticated),
-          user: data.user || null,
-        };
-      } catch (_) {
-        sessionInfo = { authenticated: false, user: null };
+    function renderOwnedProducts() {
+      const linkedInfo = document.getElementById("linkedInfo");
+      const grid = document.getElementById("ownedGrid");
+
+      if (!state.authenticated) {
+        linkedInfo.textContent = "Click Login with Discord above to view your licences.";
+        grid.innerHTML = "";
+        return;
       }
-      renderAuthBanner();
-    }
 
-    async function logoutDiscord() {
-      await fetch(getBaseUrl() + "/auth/logout", {
-        method: "POST",
-        credentials: "same-origin",
-      }).catch(() => {});
-      sessionInfo = { authenticated: false, user: null };
-      state = { storeId: "st_green_assets_hub", products: [] };
-      renderAll();
-      renderAuthBanner();
-      setStatus("Logged out of Discord session.");
-    }
-
-    async function apiJson(path, options = {}) {
-      const res = await fetch(getBaseUrl() + path, {
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-        cache: "no-store",
-        ...options,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        sessionInfo = { authenticated: false, user: null };
-        renderAuthBanner();
-        throw new Error(data.detail || "Discord session required. Click Login with Discord.");
+      if (!state.linked) {
+        linkedInfo.textContent = "Your Discord account is not linked to a Roblox account yet. Run /link in Discord first.";
+        grid.innerHTML = "";
+        return;
       }
-      if (!res.ok || data.ok === false) {
-        throw new Error(data.detail || "HTTP " + res.status);
+
+      linkedInfo.textContent = "Linked Roblox Account: " + state.linked.roblox_username + " (" + state.linked.roblox_user_id + ")";
+
+      if (!state.ownedProducts.length) {
+        grid.innerHTML = '<div style="color:var(--muted);font-size:13px;">You do not own any licences yet.</div>';
+        return;
       }
-      return data;
-    }
 
-    async function loadDashboardState() {
-      try {
-        const data = await apiJson("/api/dashboard/state");
-        state = {
-          storeId: data.storeId || "st_green_assets_hub",
-          products: Array.isArray(data.products) ? data.products : [],
-        };
-        document.getElementById("storeLabel").textContent = state.storeId;
-        renderAll();
-        setStatus("Loaded products and licenses from Supabase.");
-      } catch (err) {
-        setStatus("Dashboard sync error: " + err.message);
-      }
-    }
+      grid.innerHTML = state.ownedProducts.map((item) => {
+        const buttons = item.files && item.files.length
+          ? item.files.map((f) =>
+              '<button class="btn-primary" onclick="downloadProductFile(\'' + item.id + '\', ' + f.index + ', this)">Download ' + f.label + "</button>"
+            ).join("")
+          : '<span style="color:var(--muted);font-size:12px;">No file uploaded yet</span>';
 
-    async function grantLicense(e) {
-      e.preventDefault();
-      const productId = document.getElementById("licenseProductSelect").value;
-      const robloxUserId = Number(document.getElementById("licenseUserId").value);
-      if (!productId || !robloxUserId) return;
-
-      try {
-        await apiJson("/api/dashboard/licenses/grant", {
-          method: "POST",
-          body: JSON.stringify({ product_id: productId, roblox_user_id: robloxUserId }),
-        });
-        document.getElementById("licenseUserId").value = "";
-        await loadDashboardState();
-        setStatus("Granted " + productId + " to UserId " + robloxUserId + " in Supabase.");
-      } catch (err) {
-        setStatus("Failed to grant license: " + err.message);
-      }
-    }
-
-    async function revokeOwner(productId, robloxUserId) {
-      try {
-        await apiJson("/api/dashboard/licenses/revoke", {
-          method: "POST",
-          body: JSON.stringify({ product_id: productId, roblox_user_id: Number(robloxUserId) }),
-        });
-        await loadDashboardState();
-        setStatus("Revoked UserId " + robloxUserId + " from " + productId + " in Supabase.");
-      } catch (err) {
-        setStatus("Failed to revoke license: " + err.message);
-      }
-    }
-
-    function renderStats() {
-      const total = state.products.length;
-      const active = state.products.filter((p) => p.active).length;
-      const uniqueOwners = new Set(state.products.flatMap((p) => p.owners || [])).size;
-      document.getElementById("statProducts").textContent = String(total);
-      document.getElementById("statActive").textContent = String(active);
-      document.getElementById("statUsers").textContent = String(uniqueOwners);
-    }
-
-    function renderSelect() {
-      const sel = document.getElementById("licenseProductSelect");
-      const current = sel.value;
-      sel.innerHTML = state.products.map((p) => '<option value="' + p.id + '">' + p.name + "</option>").join("");
-      if (current && state.products.some((p) => p.id === current)) sel.value = current;
-    }
-
-    function renderProducts() {
-      const query = document.getElementById("searchInput").value.toLowerCase().trim();
-      const cat = document.getElementById("categoryFilter").value;
-      const tbody = document.getElementById("productTableBody");
-
-      const filtered = state.products.filter((p) => {
-        const matchesCat = cat === "ALL" || p.category === cat;
-        const matchesQuery = !query || p.name.toLowerCase().includes(query) || p.id.toLowerCase().includes(query);
-        return matchesCat && matchesQuery;
-      });
-
-      tbody.innerHTML = filtered.map((p) => {
-        const owners = p.owners || [];
-        const ownerChips = owners.length
-          ? owners.map((u) => '<span class="badge badge-ok" style="margin:2px;cursor:pointer;" title="Click to revoke" onclick="revokeOwner(\'' + p.id + '\', \'' + u + '\')">' + u + " ×</span>").join("")
-          : '<span style="color:var(--muted);font-size:12px;">None</span>';
-
-        return '<tr>' +
-          '<td><strong>' + p.name + '</strong><div style="font-size:11px;color:var(--muted);">' + p.id + '</div></td>' +
-          '<td>' + p.category + '</td>' +
-          '<td><span class="badge ' + (p.active ? "badge-ok" : "badge-off") + '">' + (p.active ? "Active" : "Disabled") + '</span></td>' +
-          '<td>' + ownerChips + '</td></tr>';
+        return '<div class="owned-item">' +
+          '<div>' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
+              '<strong>' + item.name + '</strong>' +
+              '<span class="badge">' + item.category + '</span>' +
+            '</div>' +
+            '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + (item.description || "Licensed Green Assets product") + '</div>' +
+          '</div>' +
+          '<div class="row-actions">' + buttons + '</div>' +
+        '</div>';
       }).join("");
     }
 
     function renderAll() {
-      renderStats();
-      renderSelect();
-      renderProducts();
+      renderAuthBanner();
+      renderOwnedProducts();
     }
 
-    async function pingApi() {
-      const base = getBaseUrl();
-      const statEl = document.getElementById("statApi");
-      const dot = document.getElementById("healthDot");
-      statEl.textContent = "Checking...";
-      try {
-        const res = await fetch(base + "/health", { cache: "no-store" });
-        if (res.ok) {
-          statEl.textContent = "Online";
-          dot.style.background = "#22c55e";
-          setStatus("Connected to " + base + "/health (" + res.status + ").");
-        } else {
-          statEl.textContent = "HTTP " + res.status;
-          dot.style.background = "#f59e0b";
-          setStatus("API responded with status " + res.status + ".");
-        }
-      } catch (_) {
-        statEl.textContent = "Offline";
-        dot.style.background = "#ef4444";
-        setStatus("Could not reach " + base + "/health.");
-      }
-    }
-
-    function exportJson() {
-      const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "green-assets-products.json";
-      a.click();
-      URL.revokeObjectURL(url);
-      setStatus("Exported green-assets-products.json.");
-    }
-
-    renderAll();
-    pingApi();
-    checkSession().then(loadDashboardState);
+    loadDashboardState();
   </script>
 </body>
 </html>`;
@@ -754,75 +831,85 @@ app.get("/api/dashboard/me", (req, res) => {
   });
 });
 
-app.get("/api/dashboard/state", requireDashboardSession, async (_req, res) => {
+app.get("/api/dashboard/state", requireDashboardSession, async (req, res) => {
   try {
-    const dashboardState = await fetchSupabaseDashboardState();
-    return res.json({ ok: true, ...dashboardState });
+    const payload = await buildDashboardPayloadForSession(req.dashboardSession);
+    return res.json({ ok: true, ...payload });
   } catch (err) {
     await sendOwnerErrorDm("dashboard:getState", err);
-    return res.status(500).json({ ok: false, detail: "Failed to load dashboard state from Supabase." });
+    return res.status(500).json({ ok: false, detail: "Failed to load licences." });
   }
 });
 
-app.post("/api/dashboard/licenses/grant", requireDashboardSession, async (req, res) => {
-  const productId = String(req.body?.product_id || "").trim();
-  const robloxUserId = Number(req.body?.roblox_user_id);
-
-  if (!productId || !Number.isFinite(robloxUserId) || robloxUserId <= 0) {
-    return res.status(400).json({ ok: false, detail: "Valid product_id and roblox_user_id are required." });
+app.post("/api/dashboard/download/:productId", requireDashboardSession, async (req, res) => {
+  const productId = String(req.params.productId || "").trim();
+  const fileIndex = Math.max(0, Number(req.body?.file_index) || 0);
+  if (!productId) {
+    return res.status(400).json({ ok: false, detail: "Invalid product ID." });
   }
 
   try {
-    const { error } = await supabase
+    const linked = await resolveRobloxForDiscord(req.dashboardSession.discord_user_id);
+    if (!linked?.roblox_user_id) {
+      return res.status(403).json({
+        ok: false,
+        detail: "Your Discord account is not linked to a Roblox account. Run /link in Discord first.",
+      });
+    }
+
+    const { data: licenseRow, error: licErr } = await supabase
       .from("licenses")
-      .upsert(
-        {
-          roblox_user_id: robloxUserId,
-          product_id: productId,
-          receipt_id: `dash_${crypto.randomBytes(6).toString("hex")}`,
-          created_at: new Date().toISOString(),
-        },
-        { onConflict: "roblox_user_id,product_id" }
-      );
-
-    if (error) throw error;
-    return res.json({ ok: true, product_id: productId, roblox_user_id: robloxUserId });
-  } catch (err) {
-    await sendOwnerErrorDm("dashboard:grantLicense", err);
-    return res.status(500).json({ ok: false, detail: "Failed to grant license in Supabase." });
-  }
-});
-
-app.post("/api/dashboard/licenses/revoke", requireDashboardSession, async (req, res) => {
-  const productId = String(req.body?.product_id || "").trim();
-  const robloxUserId = Number(req.body?.roblox_user_id);
-
-  if (!productId || !Number.isFinite(robloxUserId) || robloxUserId <= 0) {
-    return res.status(400).json({ ok: false, detail: "Valid product_id and roblox_user_id are required." });
-  }
-
-  try {
-    const { error } = await supabase
-      .from("licenses")
-      .delete()
+      .select("product_id")
+      .eq("roblox_user_id", linked.roblox_user_id)
       .eq("product_id", productId)
-      .eq("roblox_user_id", robloxUserId);
+      .limit(1)
+      .maybeSingle();
 
-    if (error) throw error;
-    return res.json({ ok: true, product_id: productId, roblox_user_id: robloxUserId });
+    if (licErr) throw licErr;
+    if (!licenseRow) {
+      return res.status(403).json({
+        ok: false,
+        detail: "Access denied: you do not own a licence for this product.",
+      });
+    }
+
+    const catalogMap = await getCatalogMap();
+    const meta = catalogMap.get(productId);
+    const chosenPath = meta?.storage_paths?.[fileIndex] || "";
+    if (!chosenPath) {
+      return res.status(404).json({
+        ok: false,
+        detail: "No file path configured for this product.",
+      });
+    }
+
+    const downloadUrl = await resolveStorageDownloadUrl(chosenPath);
+    if (!downloadUrl) {
+      return res.status(502).json({
+        ok: false,
+        detail: "Could not generate download link from storage.",
+      });
+    }
+
+    return res.json({
+      ok: true,
+      product_id: productId,
+      product_name: meta?.name || productId,
+      download_url: downloadUrl,
+    });
   } catch (err) {
-    await sendOwnerErrorDm("dashboard:revokeLicense", err);
-    return res.status(500).json({ ok: false, detail: "Failed to revoke license in Supabase." });
+    await sendOwnerErrorDm("dashboard:download", err);
+    return res.status(500).json({ ok: false, detail: "Failed to prepare download." });
   }
 });
 
 // ---------- Discord Bot & Startup ----------
-client.once("ready", async () => {
+client.once("clientReady", async () => {
   discordReady = true;
   console.log(`[Discord] Logged in as ${client.user.tag}`);
 
   try {
-    commands = getAllCommandBuilders();
+    commands = resolveCommandBuilders();
     if (DISCORD_TOKEN && CLIENT_ID && commands.length > 0) {
       const rest = new REST({ version: "10" }).setToken(DISCORD_TOKEN);
       await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
@@ -837,7 +924,7 @@ client.once("ready", async () => {
 
 client.on("interactionCreate", async (interaction) => {
   try {
-    await dispatchInteraction(interaction, { supabase, client, sendOwnerErrorDm });
+    await handleCogInteraction(interaction, { supabase, client, sendOwnerErrorDm });
   } catch (err) {
     await sendOwnerErrorDm("dispatchInteraction", err);
   }
@@ -845,7 +932,7 @@ client.on("interactionCreate", async (interaction) => {
 
 (async () => {
   try {
-    await loadCogs();
+    await initCogs();
   } catch (err) {
     await sendOwnerErrorDm("loadCogs", err);
   }
