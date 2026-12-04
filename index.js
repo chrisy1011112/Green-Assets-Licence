@@ -246,6 +246,13 @@ function clearSessionCookie(res, effectiveBaseUrl = BASE_URL) {
 }
 
 function getRobloxSession(req) {
+  const authHeader = String(req.headers?.authorization || "");
+  if (authHeader.startsWith("Bearer ")) {
+    const bearerToken = authHeader.slice(7).trim();
+    const parsedBearer = verifyToken(bearerToken);
+    if (parsedBearer?.roblox_user_id) return parsedBearer;
+  }
+
   const cookies = parseCookies(req);
   const parsed = verifyToken(cookies[SESSION_COOKIE_NAME]);
   if (!parsed || !parsed.roblox_user_id) return null;
@@ -269,34 +276,75 @@ async function resolveRobloxProfile(input) {
   const clean = String(input || "").trim();
   if (!clean) return null;
 
-  if (/^\d+$/.test(clean)) {
-    const userId = Number(clean);
-    const resp = await fetch(`https://users.roblox.com/v1/users/${userId}`);
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    if (!data?.id) return null;
-    return {
-      roblox_user_id: Number(data.id),
-      roblox_username: data.name || String(data.id),
-      display_name: data.displayName || data.name || String(data.id),
-    };
+  try {
+    if (/^\d+$/.test(clean)) {
+      const userId = Number(clean);
+      const resp = await fetch(`https://users.roblox.com/v1/users/${userId}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data?.id) {
+          return {
+            roblox_user_id: Number(data.id),
+            roblox_username: data.name || String(data.id),
+            display_name: data.displayName || data.name || String(data.id),
+          };
+        }
+      }
+    } else {
+      const resp = await fetch("https://users.roblox.com/v1/usernames/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const match = data?.data?.[0];
+        if (match?.id) {
+          return {
+            roblox_user_id: Number(match.id),
+            roblox_username: match.name || clean,
+            display_name: match.displayName || match.name || clean,
+          };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[RobloxLookup] External API failed, checking Supabase fallback:", err?.message || err);
   }
 
-  const resp = await fetch("https://users.roblox.com/v1/usernames/users", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
-  });
-  if (!resp.ok) return null;
-  const data = await resp.json();
-  const match = data?.data?.[0];
-  if (!match?.id) return null;
+  // Fallback: check Supabase licenses or linked_accounts if external API is unreachable
+  if (/^\d+$/.test(clean)) {
+    const userId = Number(clean);
+    const { data: lic } = await supabase
+      .from("licenses")
+      .select("roblox_user_id")
+      .eq("roblox_user_id", userId)
+      .limit(1)
+      .maybeSingle();
+    if (lic?.roblox_user_id) {
+      return {
+        roblox_user_id: Number(lic.roblox_user_id),
+        roblox_username: `User_${lic.roblox_user_id}`,
+        display_name: `User_${lic.roblox_user_id}`,
+      };
+    }
+  } else {
+    const { data: linked } = await supabase
+      .from("linked_accounts")
+      .select("roblox_user_id, roblox_username")
+      .ilike("roblox_username", clean)
+      .limit(1)
+      .maybeSingle();
+    if (linked?.roblox_user_id) {
+      return {
+        roblox_user_id: Number(linked.roblox_user_id),
+        roblox_username: linked.roblox_username || clean,
+        display_name: linked.roblox_username || clean,
+      };
+    }
+  }
 
-  return {
-    roblox_user_id: Number(match.id),
-    roblox_username: match.name || clean,
-    display_name: match.displayName || match.name || clean,
-  };
+  return null;
 }
 
 function normalizeStoragePaths(rawPaths, fallbackSingle) {
@@ -450,7 +498,7 @@ async function buildDashboardPayloadForSession(session) {
   };
 }
 
-// ---------- Dashboard HTML (Login Form Visible Immediately + My Licences) ----------
+// ---------- Dashboard HTML ----------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -543,7 +591,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
     </div>
     <div class="row-actions">
-      <button class="btn-ghost" type="button" onclick="loadDashboardState()">Refresh</button>
+      <button class="btn-ghost" type="button" id="refreshBtn">Refresh</button>
     </div>
   </header>
 
@@ -554,7 +602,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div style="font-size: 12px; color: var(--muted);" id="authSub">Enter your Roblox username or User ID to view and download your licences.</div>
       </div>
       <div class="row-actions" id="authActions">
-        <form class="row-actions" id="robloxLoginForm" onsubmit="loginWithRoblox(event)">
+        <form class="row-actions" id="robloxLoginForm">
           <input id="robloxLoginInput" type="text" placeholder="Roblox Username or User ID" required style="width: 230px;" />
           <button id="robloxLoginBtn" class="btn-primary" type="submit">Login</button>
         </form>
@@ -570,6 +618,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   </main>
 
   <script>
+    const TOKEN_KEY = "ga_session_token";
+
     let state = {
       storeId: "st_green_assets_hub",
       authenticated: false,
@@ -579,12 +629,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     };
 
     function setStatus(msg) {
-      document.getElementById("statusMsg").textContent = msg;
+      const el = document.getElementById("statusMsg");
+      if (el) el.textContent = msg;
+    }
+
+    function getAuthHeaders() {
+      const token = sessionStorage.getItem(TOKEN_KEY);
+      return token ? { Authorization: "Bearer " + token } : {};
     }
 
     async function loadDashboardState() {
       try {
-        const meRes = await fetch("/api/dashboard/me", { credentials: "same-origin", cache: "no-store" });
+        const meRes = await fetch("/api/dashboard/me", {
+          credentials: "same-origin",
+          headers: getAuthHeaders(),
+          cache: "no-store"
+        });
         const meData = await meRes.json().catch(() => ({}));
         state.oauthConfigured = Boolean(meData.oauthConfigured);
 
@@ -596,7 +656,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           return;
         }
 
-        const res = await fetch("/api/dashboard/state", { credentials: "same-origin", cache: "no-store" });
+        const res = await fetch("/api/dashboard/state", {
+          credentials: "same-origin",
+          headers: getAuthHeaders(),
+          cache: "no-store"
+        });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
           throw new Error(data.detail || "HTTP " + res.status);
@@ -633,11 +697,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ roblox_user: value }),
+          body: JSON.stringify({ roblox_user: value })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
           throw new Error(data.detail || "Could not sign in with Roblox.");
+        }
+        if (data.token) {
+          sessionStorage.setItem(TOKEN_KEY, data.token);
         }
         setStatus("Signed in as " + data.user.roblox_username + ".");
         await loadDashboardState();
@@ -652,7 +719,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     async function logoutRoblox() {
-      await fetch("/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
+      sessionStorage.removeItem(TOKEN_KEY);
+      await fetch("/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: getAuthHeaders()
+      }).catch(() => {});
       setStatus("Signed out.");
       await loadDashboardState();
     }
@@ -667,8 +739,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         const res = await fetch("/api/dashboard/download/" + encodeURIComponent(productId), {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ file_index: fileIndex }),
+          headers: Object.assign({ "Content-Type": "application/json" }, getAuthHeaders()),
+          body: JSON.stringify({ file_index: fileIndex })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || data.ok === false) {
@@ -692,7 +764,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (state.authenticated && state.user) {
         titleEl.textContent = "Signed in as " + state.user.roblox_username;
         subEl.textContent = "Roblox User ID: " + state.user.roblox_user_id;
-        actionsEl.innerHTML = '<button class="btn-ghost" type="button" onclick="logoutRoblox()">Logout</button>';
+        actionsEl.innerHTML = '<button class="btn-ghost" type="button" id="logoutBtn">Logout</button>';
+        const logoutBtn = document.getElementById("logoutBtn");
+        if (logoutBtn) logoutBtn.addEventListener("click", logoutRoblox);
       } else {
         titleEl.textContent = "Sign in with Roblox";
         subEl.textContent = "Enter your Roblox username or User ID to view and download your licences.";
@@ -701,10 +775,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           : "";
         actionsEl.innerHTML =
           oauthBtn +
-          '<form class="row-actions" id="robloxLoginForm" onsubmit="loginWithRoblox(event)">' +
+          '<form class="row-actions" id="robloxLoginForm">' +
             '<input id="robloxLoginInput" type="text" placeholder="Roblox Username or User ID" required style="width: 230px;" />' +
             '<button id="robloxLoginBtn" class="btn-primary" type="submit">Login</button>' +
           "</form>";
+        const form = document.getElementById("robloxLoginForm");
+        if (form) form.addEventListener("submit", loginWithRoblox);
       }
     }
 
@@ -728,21 +804,35 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       grid.innerHTML = state.ownedProducts.map((item) => {
         const buttons = item.files && item.files.length
           ? item.files.map((f) =>
-              '<button class="btn-primary" type="button" onclick="downloadProductFile(\'' + item.id + '\', ' + f.index + ', this)">Download ' + f.label + "</button>"
+              '<button class="btn-primary dl-btn" type="button" data-pid="' +
+              encodeURIComponent(item.id) +
+              '" data-idx="' +
+              f.index +
+              '">Download ' +
+              f.label +
+              "</button>"
             ).join("")
           : '<span style="color:var(--muted);font-size:12px;">No file uploaded yet</span>';
 
         return '<div class="owned-item">' +
-          '<div>' +
+          "<div>" +
             '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
-              '<strong>' + item.name + '</strong>' +
-              '<span class="badge">' + item.category + '</span>' +
-            '</div>' +
-            '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + (item.description || "Licensed Green Assets product") + '</div>' +
-          '</div>' +
-          '<div class="row-actions">' + buttons + '</div>' +
-        '</div>';
+              "<strong>" + item.name + "</strong>" +
+              '<span class="badge">' + item.category + "</span>" +
+            "</div>" +
+            '<div style="font-size:12px;color:var(--muted);margin-top:6px;">' + (item.description || "Licensed Green Assets product") + "</div>" +
+          "</div>" +
+          '<div class="row-actions">' + buttons + "</div>" +
+        "</div>";
       }).join("");
+
+      grid.querySelectorAll(".dl-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const pid = decodeURIComponent(btn.getAttribute("data-pid") || "");
+          const idx = Number(btn.getAttribute("data-idx") || 0);
+          downloadProductFile(pid, idx, btn);
+        });
+      });
     }
 
     function renderAll() {
@@ -750,7 +840,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       renderOwnedProducts();
     }
 
-    loadDashboardState();
+    document.addEventListener("DOMContentLoaded", () => {
+      const initialForm = document.getElementById("robloxLoginForm");
+      if (initialForm) initialForm.addEventListener("submit", loginWithRoblox);
+      const refreshBtn = document.getElementById("refreshBtn");
+      if (refreshBtn) refreshBtn.addEventListener("click", loadDashboardState);
+      renderAll();
+      loadDashboardState();
+    });
   </script>
 </body>
 </html>`;
@@ -769,8 +866,12 @@ app.post("/auth/roblox/login", async (req, res) => {
     }
 
     const effectiveBase = getEffectiveBaseUrl(req);
+    const token = signToken({
+      ...profile,
+      exp: Date.now() + SESSION_TTL_SECONDS * 1000,
+    });
     setSessionCookie(res, profile, effectiveBase);
-    return res.json({ ok: true, user: profile });
+    return res.json({ ok: true, user: profile, token });
   } catch (err) {
     await sendOwnerErrorDm("auth:robloxLogin", err);
     return res.status(500).json({ ok: false, detail: "Failed to verify Roblox account." });
