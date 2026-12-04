@@ -450,7 +450,7 @@ async function buildDashboardPayloadForSession(session) {
   };
 }
 
-// ---------- Dashboard HTML (Roblox Login + My Licences) ----------
+// ---------- Dashboard HTML (Login Form Visible Immediately + My Licences) ----------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -553,7 +553,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <strong id="authTitle">Sign in with Roblox</strong>
         <div style="font-size: 12px; color: var(--muted);" id="authSub">Enter your Roblox username or User ID to view and download your licences.</div>
       </div>
-      <div class="row-actions" id="authActions"></div>
+      <div class="row-actions" id="authActions">
+        <form class="row-actions" id="robloxLoginForm" onsubmit="loginWithRoblox(event)">
+          <input id="robloxLoginInput" type="text" placeholder="Roblox Username or User ID" required style="width: 230px;" />
+          <button id="robloxLoginBtn" class="btn-primary" type="submit">Login</button>
+        </form>
+      </div>
     </section>
 
     <section class="card">
@@ -617,8 +622,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const value = input ? input.value.trim() : "";
       if (!value) return;
 
-      btn.disabled = true;
-      btn.textContent = "Signing in...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Signing in...";
+      }
       setStatus("Looking up Roblox account...");
 
       try {
@@ -694,8 +701,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           : "";
         actionsEl.innerHTML =
           oauthBtn +
-          '<form class="row-actions" onsubmit="loginWithRoblox(event)">' +
-            '<input id="robloxLoginInput" type="text" placeholder="Roblox Username or User ID" required style="width:220px;" />' +
+          '<form class="row-actions" id="robloxLoginForm" onsubmit="loginWithRoblox(event)">' +
+            '<input id="robloxLoginInput" type="text" placeholder="Roblox Username or User ID" required style="width: 230px;" />' +
             '<button id="robloxLoginBtn" class="btn-primary" type="submit">Login</button>' +
           "</form>";
       }
